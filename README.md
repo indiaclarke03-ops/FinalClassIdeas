@@ -14,7 +14,7 @@ Lab repo: https://github.com/Ethical-Tech-CoLab/final-boss-fall-2026
 
 ## Play the prototype
 Open `index.html` (landing page) or `prototype/index.html` in a browser. There's no build step.
-Live, once GitHub Pages is enabled: `https://indiaclarke03-ops.github.io/FinalBoss-Ideas/`
+Live, once GitHub Pages is enabled: `https://indiaclarke03-ops.github.io/FinalClassIdeas/`
 
 ## Course content mapped to mechanics
 | Course topic | Mechanic |
