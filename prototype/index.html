@@ -97,7 +97,7 @@ function makeApplicant(){
   const hideN=Math.min(all.length, bad?2:1);
   while(hidden.size<hideN && all.length) hidden.add(rnd(all));
   return {name:`${rnd(NAMES)} ${rnd(SUFF)}`,country:rnd(["Singapore","Malaysia","Thailand","USA (Delaware)","USA (California)","Taiwan"]),
-    order:bad?rnd([40,60,80,120]):rnd([8,12,20,30,60]),bad,flags,hidden};
+    order:bad?rnd([20,30,40,60,80,120]):rnd([8,12,20,30,40,60,80]),bad,flags,hidden};
 }
 function render(){
   $('h-round').textContent=`${Math.min(round+1,TOTAL)}/${TOTAL}`;$('h-rev').textContent=`$${rev}M`;$('h-div').textContent=div;$('h-budget').textContent=budget;$('h-rep').textContent=rep;

@@ -2,6 +2,7 @@
 
 ## In my personal repo (this one)
 - [x] README with concept, links, status
+- [x] concept.md and specification.md
 - [x] IDEAS.md with level concepts
 - [x] Prototype that runs with no build step
 - [x] LICENSE (MIT) and .gitignore

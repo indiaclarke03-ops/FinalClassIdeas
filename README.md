@@ -5,14 +5,16 @@ Lab repo: https://github.com/Ethical-Tech-CoLab/final-boss-fall-2026
 
 **Concept:** *The Adversary learns.* Each level turns one piece of course content into a defend-or-investigate challenge, with an opponent that adapts to whatever rules you enforce. The Final Boss combines every level's tactics.
 
-- 📄 [IDEAS.md](IDEAS.md): six level concepts and the Final Boss design
+- 💡 [concept.md](concept.md): pitch, core loop, shared systems, levels, Final Boss
+- 🛠️ [specification.md](specification.md): lab repo structure, level interface, Gatekeeper spec
+- 📄 [IDEAS.md](IDEAS.md): six level concepts and the Final Boss design in detail
 - 🎮 [prototype/](prototype/index.html): **Gatekeeper**, a playable level (vanilla HTML/JS, no build step)
 - 🧭 [docs/game-design.md](docs/game-design.md): core loop, shared systems, data model
 - ✅ [docs/project-startup.md](docs/project-startup.md): startup checklist and how this moves into the lab repo
 
 ## Play the prototype
-Open `prototype/index.html` in a browser, or enable GitHub Pages (Settings → Pages → `main` / root) and visit
-`https://<your-username>.github.io/final-boss-ideas/prototype/`
+Open `index.html` (landing page) or `prototype/index.html` in a browser. There's no build step.
+Live, once GitHub Pages is enabled: `https://indiaclarke03-ops.github.io/FinalBoss-Ideas/`
 
 ## Course content mapped to mechanics
 | Course topic | Mechanic |
