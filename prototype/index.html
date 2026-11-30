@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gatekeeper — Final Boss prototype</title>
+<style>
+:root{--bg:#0f1730;--panel:#18223f;--ink:#eef1f8;--muted:#9aa5c4;--copper:#d08a4c;--red:#e05a4f;--green:#5bbf8a;--line:#2a3658}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:radial-gradient(1200px 600px at 70% -10%,#24305a,var(--bg));color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif;min-height:100vh}
+.wrap{max-width:1080px;margin:0 auto;padding:24px 18px 60px}
+h1{font-family:Georgia,Cambria,serif;font-size:clamp(28px,4vw,42px);margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 18px}
+.hud{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.hud div{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.hud b{display:block;font-size:22px}
+.hud span{font-size:12px;color:var(--muted)}
+.game{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px}
+@media(max-width:760px){.game{grid-template-columns:1fr}.hud{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+.applicant h2{margin:0;font-family:Georgia,serif;font-size:24px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:12px}
+.attrs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}
+.attr{background:#111a33;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:14px}
+.attr small{display:block;color:var(--muted);font-size:12px}
+.attr.hidden{color:#6c7899;font-style:italic}
+.attr.flag{border-color:var(--copper)}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
+button{font:inherit;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:#22305a;color:var(--ink);cursor:pointer}
+button:focus-visible{outline:3px solid var(--copper);outline-offset:2px}
+button.approve{background:#1f5a42;border-color:#2e7d5b}
+button.deny{background:#6a2420;border-color:#8b332d}
+button.inv{background:#5a3d1d;border-color:#7d5528}
+button:disabled{opacity:.4;cursor:not-allowed}
+.log{max-height:420px;overflow:auto;font-size:14px}
+.log p{margin:0 0 8px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.good{color:var(--green)}.bad{color:var(--red)}.warn{color:var(--copper)}
+.boss{margin-top:16px;display:flex;gap:14px;align-items:center}
+.boss svg{flex:none}
+.bar{height:10px;background:#111a33;border-radius:99px;overflow:hidden;margin-top:6px}
+.bar span{display:block;height:100%;background:linear-gradient(90deg,var(--copper),var(--red));transition:width .4s}
+.end{text-align:center;padding:30px}
+.end h2{font-family:Georgia,serif;font-size:32px;margin:0 0 8px}
+@media (prefers-reduced-motion:reduce){.bar span{transition:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Gatekeeper</h1>
+  <p class="sub">Level prototype for <b>Final Boss</b>. You run a chipmaker's partner program. Approve real customers, block fronts, and watch the Adversary learn from every decision you make.</p>
+  <div class="hud">
+    <div><b id="h-round">1/12</b><span>Applicant</span></div>
+    <div><b id="h-rev">$0M</b><span>Legit revenue</span></div>
+    <div><b id="h-div">0</b><span>Racks diverted</span></div>
+    <div><b id="h-budget">6</b><span>Investigations left</span></div>
+    <div><b id="h-rep">100</b><span>Program reputation</span></div>
+  </div>
+  <div class="game">
+    <div class="card applicant" id="applicant"></div>
+    <div class="card">
+      <h3 style="margin-top:0">Case log</h3>
+      <div class="log" id="log"><p class="warn">The Adversary is watching which red flags you act on…</p></div>
+      <div class="boss">
+        <svg width="56" height="56" viewBox="0 0 56 56" aria-hidden="true"><circle cx="28" cy="28" r="26" fill="#2a1420" stroke="#e05a4f" stroke-width="2"/><path d="M16 22l8 4M40 22l-8 4" stroke="#e05a4f" stroke-width="3" stroke-linecap="round"/><path d="M18 38q10-8 20 0" stroke="#e05a4f" stroke-width="3" fill="none" stroke-linecap="round"/></svg>
+        <div style="flex:1"><b>Adversary adaptation</b><div class="small" id="adapt" style="font-size:13px;color:var(--muted)">No patterns learned yet.</div><div class="bar"><span id="adapt-bar" style="width:0%"></span></div></div>
+      </div>
+    </div>
+  </div>
+  <p style="color:var(--muted);font-size:13px;margin-top:18px">The mechanics are inspired by the 2025–26 chip-diversion cases (young shells, renamed subsidiaries, SE Asian transit, mislabeled goods) and the Ronin bridge hack (stale permissions). All companies in the game are fictional.</p>
+</div>
+<script>
+{
+const FLAGS={young:"Incorporated < 1 yr ago",rename:"Recent name change",massaddr:"Mass-registration address",route:"Ships via transit hub",mislabel:"Goods described vaguely",opaque:"Owners not disclosed",volume:"Order far above stated size"};
+const NAMES=["Harbor","Lumen","Vertex","Coral","Summit","Northwind","Jade","Atlas","Orchid","Meridian","Kestrel","Silverline","Pioneer","Tidewater","Cobalt"];
+const SUFF=["Realty LLC","Data Pte Ltd","Compute Inc","Cloud Sdn Bhd","Systems Corp","AI Holdings","Digital LLC"];
+const learned={}; // flag -> how often the player acted on it
+let round=0,rev=0,div=0,budget=6,rep=100,cur=null,revealed=false;
+const TOTAL=12;
+const $=id=>document.getElementById(id);
+const rnd=a=>a[Math.floor(Math.random()*a.length)];
+function makeApplicant(){
+  const bad=Math.random()<0.5;
+  const flags=new Set();
+  const pool=Object.keys(FLAGS);
+  if(bad){
+    // fronts carry 3-4 flags, but avoid those the player has punished most
+    const ranked=pool.slice().sort((a,b)=>(learned[a]||0)-(learned[b]||0));
+    const n=3+Math.floor(Math.random()*2);
+    for(const f of ranked){ if(flags.size>=n) break; if(Math.random()<0.75 || (learned[f]||0)===0) flags.add(f); }
+  } else {
+    // legit customers sometimes carry 0-2 innocent flags (false-positive bait)
+    const n=Math.floor(Math.random()*3);
+    while(flags.size<n) flags.add(rnd(pool));
+  }
+  // one or two flags are hidden until investigated
+  const all=[...flags]; const hidden=new Set();
+  const hideN=Math.min(all.length, bad?2:1);
+  while(hidden.size<hideN && all.length) hidden.add(rnd(all));
+  return {name:`${rnd(NAMES)} ${rnd(SUFF)}`,country:rnd(["Singapore","Malaysia","Thailand","USA (Delaware)","USA (California)","Taiwan"]),
+    order:bad?rnd([40,60,80,120]):rnd([8,12,20,30,60]),bad,flags,hidden};
+}
+function render(){
+  $('h-round').textContent=`${Math.min(round+1,TOTAL)}/${TOTAL}`;$('h-rev').textContent=`$${rev}M`;$('h-div').textContent=div;$('h-budget').textContent=budget;$('h-rep').textContent=rep;
+  if(round>=TOTAL){return end();}
+  const a=cur;
+  const rows=Object.entries(FLAGS).map(([k,l])=>{
+    const has=a.flags.has(k), hid=a.hidden.has(k)&&!revealed;
+    if(!has) return '';
+    return hid?`<div class="attr hidden"><small>Hidden signal</small>Investigate to reveal</div>`:`<div class="attr flag"><small>Signal</small>${l}</div>`;
+  }).join('') || '<div class="attr"><small>Signals</small>None visible</div>';
+  $('applicant').innerHTML=`<div class="meta">Partner application</div><h2>${a.name}</h2>
+    <div class="meta">${a.country} · requesting ${a.order} GPU racks</div>
+    <div class="attrs">${rows}</div>
+    <div class="btns"><button class="approve" id="b-ok">Approve partner</button><button class="deny" id="b-no">Deny</button>
+    <button class="inv" id="b-inv" ${budget<1||revealed?'disabled':''}>Investigate (${budget})</button></div>`;
+  $('b-ok').onclick=()=>decide(true);$('b-no').onclick=()=>decide(false);$('b-inv').onclick=investigate;
+  const tot=Object.values(learned).reduce((s,v)=>s+v,0);
+  $('adapt-bar').style.width=Math.min(100,tot*9)+'%';
+  const top=Object.entries(learned).sort((x,y)=>y[1]-x[1]).slice(0,2).map(([k])=>FLAGS[k]);
+  $('adapt').textContent=top.length?`Now avoiding: ${top.join('; ')}`:'No patterns learned yet.';
+}
+function log(html){const p=document.createElement('p');p.innerHTML=html;$('log').prepend(p);}
+function investigate(){budget--;revealed=true;log(`<span class="warn">Investigated ${cur.name}.</span> Hidden signals revealed.`);render();}
+function decide(ok){
+  const a=cur;
+  const visible=[...a.flags].filter(f=>!a.hidden.has(f)||revealed);
+  if(!ok) visible.forEach(f=>learned[f]=(learned[f]||0)+1); // adversary learns what you punish
+  if(ok&&!a.bad){rev+=a.order;log(`<span class="good">✓ ${a.name}</span> was a real customer. +$${a.order}M`);}
+  if(ok&&a.bad){div+=a.order;rep-=15;log(`<span class="bad">✗ ${a.name}</span> was a front. ${a.order} racks resurfaced in a restricted data center. Reputation −15`);}
+  if(!ok&&a.bad){rep+=3;log(`<span class="good">✓ Blocked ${a.name}</span>, a front. The Adversary notes which signals gave it away.`);}
+  if(!ok&&!a.bad){rep-=5;log(`<span class="bad">✗ Denied ${a.name}</span>, a legitimate customer. Lost $${a.order}M in sales; reputation −5`);}
+  round++;revealed=false;cur=makeApplicant();render();
+}
+function end(){
+  const grade = div===0&&rev>100?'Resilient':div<100?'Leaky':'Captured';
+  $('applicant').innerHTML=`<div class="end"><h2>${grade}</h2><p>Legit revenue $${rev}M · Racks diverted ${div} · Reputation ${rep}</p>
+   <p style="color:var(--muted)">Lesson: every rule you enforce becomes a rule the Adversary learns to dodge. A static checklist is a closed reputation system. Investigations cost money, and false positives cost customers. In the full game, the Final Boss combines this level's tactics with the others.</p>
+   <button id="b-again">Play again</button></div>`;
+  $('b-again').onclick=()=>{round=0;rev=0;div=0;budget=6;rep=100;for(const k in learned)delete learned[k];$('log').innerHTML='';cur=makeApplicant();render();};
+}
+cur=makeApplicant();render();
+}
+</script>
+</body>
+</html>
