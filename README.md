@@ -48,6 +48,7 @@ Live: https://indiaclarke03-ops.github.io/FinalClassIdeas/
 - [x] CASCADE v1 playable (six seats, globe, debrief, tests)
 - [x] CASCADE v2: live clocks, emergency alerts, big decisions, flash calls, interactive operations board, guided tour, three difficulties
 - [x] CASCADE v3: drag-and-drop cards, token voting with hold-to-lock, wildcard draft, swipe flash calls, real-world field orders, combos, per-action visual effects
+- [x] Named players: 1–12 people, editable names, teams can share a character, the computer plays empty seats
 - [ ] Feedback from class
 - [ ] Move ideas into the lab repo (see docs/project-startup.md)
 

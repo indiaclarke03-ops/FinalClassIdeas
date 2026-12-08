@@ -45,6 +45,24 @@
   const slow = x => x * Math.max(SPEED, 0.3);
   const later = (fn, ms) => setTimeout(fn, slow(ms));
   const humanList = () => seats.filter(p => ui.humans[p.id]);
+  // Real people at the table. Each player takes one seat; several players can share a seat as a team.
+  const MAX_PLAYERS = 12;
+  function loadPlayers() {
+    try {
+      const saved = JSON.parse(localStorage.getItem('cascade-players') || 'null');
+      if (Array.isArray(saved) && saved.length && saved.every(x => x && typeof x.name === 'string' && byId[x.seat])) return saved.slice(0, MAX_PLAYERS);
+    } catch (e) { /* storage unavailable */ }
+    return seats.map((p, i) => ({ name: 'Player ' + (i + 1), seat: p.id }));
+  }
+  ui.players = loadPlayers();
+  function syncHumans() { seats.forEach(p => { ui.humans[p.id] = ui.players.some(x => x.seat === p.id); }); }
+  syncHumans();
+  const seatPlayers = id => ui.players.filter(x => x.seat === id).map(x => x.name);
+  const pn = p => seatPlayers(p.id).join(' & ');
+  const who = p => (pn(p) ? `${pn(p)} (${p.first})` : p.first);
+  const whoShort = p => seatPlayers(p.id)[0] || p.first;
+  const feedWho = p => (pn(p) ? who(p) : `Computer (${p.first})`);
+  const sharePlayer = (a, b) => seatPlayers(a.id).some(n => seatPlayers(b.id).includes(n));
 
   // ---------- title globe ----------
   const globe = window.CascadeGlobe.create($('#bg'), {
@@ -300,15 +318,22 @@
   function pulseOrb() { const o = $('.trust-orb'); if (!o) return; o.classList.remove('pulse'); void o.offsetWidth; o.classList.add('pulse'); }
 
   // ---------- dock: seats, hand ----------
+  function setHTML(el, html) { if (el.__html === html) return false; el.__html = html; el.innerHTML = html; return true; }
   function renderSeats() {
-    $('#seats').innerHTML = seats.map(p => {
+    setHTML($('#seats'), seats.map(p => {
       const ap = S ? S.ap[p.id] : E.AP;
-      return `<button type="button" class="seatb${ui.seat === p.id ? ' on' : ''}${ap ? '' : ' out'}" data-seat="${p.id}" style="--accent:${p.accent}" aria-pressed="${ui.seat === p.id}" aria-label="${esc(p.name)}, ${ap} action points${ui.humans[p.id] ? '' : ', auto'} (key ${p.key})">
+      return `<button type="button" class="seatb${ui.seat === p.id ? ' on' : ''}${ap ? '' : ' out'}" data-seat="${p.id}" style="--accent:${p.accent}" aria-pressed="${ui.seat === p.id}" aria-label="${esc(p.name)}${pn(p) ? ', played by ' + esc(pn(p)) : ', computer'}, ${ap} action points (key ${p.key})">
         <span class="k">${p.key}</span><span class="gems">${Array.from({ length: Math.max(3, ap) }, (_, i) => `<i class="${i < ap ? '' : 'used'}"></i>`).join('')}</span>
-        <span class="av">${face(p)}</span><span class="nm">${esc(p.first)}</span><span class="pts">${S ? S.scores[p.id] : 0}★</span>${ui.humans[p.id] ? '' : '<span class="auto">AUTO</span>'}</button>`;
-    }).join('');
-    $$('#seats .seatb').forEach(b => { b.onclick = () => setSeat(b.dataset.seat); });
+        <span class="av">${face(p)}</span><span class="nm" title="${esc(who(p))}">${esc(whoShort(p))}${seatPlayers(p.id).length > 1 ? ` +${seatPlayers(p.id).length - 1}` : ""}</span><span class="pts">${S ? S.scores[p.id] : 0}★</span>${ui.humans[p.id] ? '' : '<span class="auto">AUTO</span>'}</button>`;
+    }).join(''));
   }
+  function onTap(root, sel, fn) {
+    let down = null;
+    root.addEventListener('pointerdown', e => { const b = e.target.closest(sel); down = b && e.button <= 0 ? { x: e.clientX, y: e.clientY } : null; });
+    root.addEventListener('pointerup', e => { const b = e.target.closest(sel); if (!b || !down || b.disabled) return; if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 12) return; down = null; fn(b, e); });
+    root.addEventListener('click', e => { if (e.detail !== 0) return; const b = e.target.closest(sel); if (b && !b.disabled) fn(b, e); });
+  }
+  onTap($('#seats'), '.seatb', b => setSeat(b.dataset.seat));
   function setSeat(id) {
     if (!byId[id]) return;
     if (ui.seat !== id) disarm();
@@ -336,15 +361,15 @@
   }
   function renderHand() {
     const hand = $('#hand'), end = $('#dock-end');
-    if (!S) { hand.innerHTML = ''; end.innerHTML = ''; return; }
+    if (!S) { setHTML(hand, ''); setHTML(end, ''); return; }
     const p = byId[ui.seat];
     const ap = S.ap[p.id];
-    const head = `<div class="hand-head"><span class="gems" aria-label="${ap} action points">${Array.from({ length: Math.max(3, ap) }, (_, i) => `<i class="${i < ap ? '' : 'used'}"></i>`).join('')}</span><b>${esc(p.first)}</b><small>${esc(p.domain.split('.')[0])}</small></div>`;
+    const head = `<div class="hand-head"><span class="gems" aria-label="${ap} action points">${Array.from({ length: Math.max(3, ap) }, (_, i) => `<i class="${i < ap ? '' : 'used'}"></i>`).join('')}</span><b>${esc(p.first)}</b>${pn(p) ? `<small class="pl">${esc(pn(p))}</small>` : ''}<small>${esc(p.domain.split('.')[0])}</small></div>`;
     if (!ui.humans[p.id]) {
-      hand.innerHTML = head + `<p class="hand-head" style="max-width:260px"><small>${esc(p.first)} is played by the computer. Auto seats act twice each period.</small></p>`;
+      setHTML(hand, head + `<p class="hand-head" style="max-width:260px"><small>${esc(p.first)} is played by the computer. Auto seats act twice each period.</small></p>`);
     } else {
       const acts = E.ACTIONS[p.id].filter(a => !a.secret);
-      hand.innerHTML = head + acts.map((a, i) => {
+      setHTML(hand, head + acts.map((a, i) => {
         const c = U.cards[p.id][a.id];
         const why = cardWhy(p.id, a);
         const n = acts.length, tilt = (i - (n - 1) / 2) * 3;
@@ -353,17 +378,14 @@
           <span class="c-cost${a.ap ? '' : ' free'}">${a.ap || 'FREE'}</span>${a.once ? '<span class="c-once">ONCE</span>' : ''}
           <span class="c-art">${ico(c.icon)}</span><span class="c-name">${esc(c.name)}</span><span class="c-line">${esc(c.line)}</span>
           ${why ? `<span class="why">${esc(why)}</span>` : ''}<span class="c-tag">${a.target === 'node' ? 'drag onto a dot' : a.target === 'channel' ? 'drag · pick a route' : 'drag onto board'}</span></button>`;
-      }).join('');
-      $$('#hand .card').forEach(b => {
-        b.addEventListener('pointerdown', e => onCardDown(e, b));
-        b.addEventListener('click', e => { if (e.detail === 0) armCard(b.dataset.act); });
-      });
+      }).join(''));
     }
-    end.innerHTML = (ui.humans[p.id] ? `<button type="button" class="secretb" id="secretb">${ico('lock')} ${esc(p.first)}\u2019s secret</button>` : '') +
-      (ui.phase === 'ops' ? `<button type="button" id="endnow">${ico('zap')} Done: skip to end of period</button>` : '');
-    if ($('#secretb')) $('#secretb').onclick = () => openPeek(p.id);
-    if ($('#endnow')) $('#endnow').onclick = endOpsEarly;
+    setHTML(end, (ui.humans[p.id] ? `<button type="button" class="secretb" id="secretb">${ico('lock')} ${esc(whoShort(p))}: ${esc(p.first)}\u2019s secret</button>` : '') +
+      (ui.phase === 'ops' ? `<button type="button" id="endnow">${ico('zap')} Done: skip to end of period</button>` : ''));
   }
+  $('#hand').addEventListener('pointerdown', e => { const b = e.target.closest('.card'); if (b) onCardDown(e, b); });
+  $('#hand').addEventListener('click', e => { const b = e.target.closest('.card'); if (b && e.detail === 0) armCard(b.dataset.act); });
+  onTap($('#dock-end'), 'button', b => { if (b.id === 'secretb') openPeek(ui.seat); else if (b.id === 'endnow') endOpsEarly(); });
 
   // ---------- card play: drag, click-to-arm, keyboard ----------
   function overStage(e) { const r = $('#stage').getBoundingClientRect(); return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom; }
@@ -483,7 +505,7 @@
     if (!r.ok) { toast('Can\u2019t do that', r.reason, 'bad', 2400); A.bad(); return r; }
     const c = U.cards[seat][actId];
     const a = actDef(seat, actId);
-    let line = `${p.first}: ${c.name}`;
+    let line = `${feedWho(p)}: ${c.name}`;
     if (a.target === 'node') line += ` → ${nodeName(target)}`;
     if (a.target === 'channel') line += ` (${D.channels[target].label})`;
     if (!a.secret) wire(line, 'act', c.icon);
@@ -535,7 +557,7 @@
     const el = $('#combo');
     const bonus = Math.floor(ui.combo.n / 3) > Math.floor(prev / 3);
     if (bonus) E.award(S, seat, 1, 2, 'combo');
-    el.innerHTML = `${words[ui.combo.n] || 'COMBO ×' + ui.combo.n}!<small>${bonus ? '+2 TRUST · +1★ ' + esc(byId[seat].first.toUpperCase()) : 'KEEP IT GOING'}</small>`;
+    el.innerHTML = `${words[ui.combo.n] || 'COMBO ×' + ui.combo.n}!<small>${bonus ? '+2 TRUST · +1★ ' + esc(whoShort(byId[seat]).toUpperCase()) : 'KEEP IT GOING'}</small>`;
     el.classList.remove('go'); void el.offsetWidth; el.classList.add('go');
     A.reveal();
     if (bonus) { pulseOrb(); renderHud(); }
@@ -555,7 +577,7 @@
       <p class="tagline">A poisoned plugin is turning the world\u2019s AI agents against the companies that run them. You have 72 hours.</p>
       <div class="pills"><span>${ico('hand')} play cards on a live board</span><span>${ico('users')} vote on hard calls</span><span>${ico('dice')} draft wildcards</span><span>${ico('siren')} real-world field orders</span></div>
       <div class="row center"><button class="primary" id="go" autofocus>Set up a game</button><button id="rules0">How to play</button></div>
-      <p class="disclaimer">3–6 players · one shared screen · about 50 minutes. Every person, company and agency in play is fictional; the scenario is built from real incidents, cited in the debrief.</p>
+      <p class="disclaimer">1–12 players, teams welcome · one shared screen · about 50 minutes. Every person, company and agency in play is fictional; the scenario is built from real incidents, cited in the debrief.</p>
     </div></div>`, 'title');
     $('#go').onclick = () => { A.unlock(); A.click(); showSetup(); };
     $('#rules0').onclick = () => showRules();
@@ -565,10 +587,15 @@
     open(`<div class="sheet">
       <div class="kicker">Set up</div>
       <h2 id="ov-title">Who\u2019s at the table?</h2>
-      <p class="lede">Each player takes a seat. The computer plays any empty seats.</p>
+      <p class="lede">Add everyone who’s playing and pick their character. Empty characters are played by the computer. More than six people? Share a character as a team.</p>
       <div class="setup-grid">
-        <div class="seatpick">${seats.map(p => `<div class="sp"><span class="ph">${face(p)}</span><span><b>${esc(p.name)}</b><small>${esc(p.role)}, ${esc(p.org)}</small></span>
-          <span class="seg" role="radiogroup" aria-label="${esc(p.first)}"><label><input type="radio" name="h-${p.id}" value="1" ${ui.humans[p.id] ? 'checked' : ''}><span>Player</span></label><label><input type="radio" name="h-${p.id}" value="0" ${ui.humans[p.id] ? '' : 'checked'}><span>Auto</span></label></span></div>`).join('')}</div>
+        <div class="players">
+          <div class="pc-head"><b>Players</b>
+            <span class="stepper" role="group" aria-label="Number of players"><button type="button" id="pminus" aria-label="One fewer player">−</button><output id="pcount" aria-live="polite">${ui.players.length}</output><button type="button" id="pplus" aria-label="One more player">+</button></span>
+            <button type="button" id="deal" class="ghost">Deal seats evenly</button></div>
+          <div id="prows" class="prows"></div>
+          <div id="seatsum" class="seatsum" aria-live="polite"></div>
+        </div>
         <div>
           <div class="opt"><b>Difficulty</b><span class="seg" role="radiogroup" aria-label="Difficulty">${Object.keys(TIMES).map(k => `<label><input type="radio" name="diff" value="${k}" ${ui.difficulty === k ? 'checked' : ''}><span>${TIMES[k].label}</span></label>`).join('')}</span>
             <p id="diff-desc"></p></div>
@@ -583,9 +610,32 @@
     const upd = () => { const d = $('input[name=diff]:checked').value; $('#diff-desc').textContent = `${TIMES[d].desc} Votes ${TIMES[d].decide}s · operations ${TIMES[d].ops / 60} min · flash calls ${TIMES[d].flash}s.`; };
     $$('input[name=diff]').forEach(i => { i.onchange = upd; });
     upd();
+    // players panel
+    const fewest = () => seats.map(p => p.id).sort((a, b) => ui.players.filter(x => x.seat === a).length - ui.players.filter(x => x.seat === b).length || seats.findIndex(s => s.id === a) - seats.findIndex(s => s.id === b))[0];
+    const drawPlayers = () => {
+      $('#pcount').textContent = ui.players.length;
+      $('#pminus').disabled = ui.players.length <= 1;
+      $('#pplus').disabled = ui.players.length >= MAX_PLAYERS;
+      $('#prows').innerHTML = ui.players.map((x, i) => `<div class="prow"><span class="pnum" style="--accent:${byId[x.seat].accent}">${i + 1}</span>
+        <input type="text" maxlength="18" value="${esc(x.name)}" data-i="${i}" aria-label="Player ${i + 1} name" autocomplete="off" spellcheck="false">
+        <select data-i="${i}" aria-label="Character for player ${i + 1}">${seats.map(p => `<option value="${p.id}" ${x.seat === p.id ? 'selected' : ''}>${esc(p.first)} · ${esc(p.org)}</option>`).join('')}</select></div>`).join('');
+      $$('#prows input').forEach(inp => { inp.oninput = () => { ui.players[inp.dataset.i].name = inp.value.trim() || 'Player ' + (+inp.dataset.i + 1); drawSeats(); }; });
+      $$('#prows select').forEach(sel => { sel.onchange = () => { ui.players[sel.dataset.i].seat = sel.value; drawPlayers(); }; });
+      drawSeats();
+    };
+    const drawSeats = () => {
+      syncHumans();
+      $('#seatsum').innerHTML = seats.map(p => { const names = pn(p); return `<div class="ss${names ? '' : ' cpu'}" style="--accent:${p.accent}"><span class="ph">${face(p)}</span><span><b>${esc(p.first)}</b><small>${esc(p.role)}</small><em>${names ? esc(names) : 'Computer'}</em></span></div>`; }).join('');
+    };
+    $('#pplus').onclick = () => { if (ui.players.length >= MAX_PLAYERS) return; ui.players.push({ name: 'Player ' + (ui.players.length + 1), seat: fewest() }); drawPlayers(); const ins = $$('#prows input'); ins[ins.length - 1].focus(); ins[ins.length - 1].select(); };
+    $('#pminus').onclick = () => { if (ui.players.length > 1) { ui.players.pop(); drawPlayers(); } };
+    $('#deal').onclick = () => { ui.players.forEach((x, i) => { x.seat = seats[i % seats.length].id; }); drawPlayers(); };
+    drawPlayers();
     $('#back').onclick = showTitle;
     $('#begin').onclick = () => {
-      seats.forEach(p => { ui.humans[p.id] = $(`input[name=h-${p.id}]:checked`).value === '1'; });
+      ui.players.forEach((x, i) => { x.name = (x.name || '').trim() || 'Player ' + (i + 1); });
+      try { localStorage.setItem('cascade-players', JSON.stringify(ui.players)); } catch (e) { /* storage unavailable */ }
+      syncHumans();
       ui.difficulty = $('input[name=diff]:checked').value;
       ui.tutorial = $('#tut').checked;
       ui.fieldOrders = $('#fld').checked;
@@ -615,9 +665,9 @@
     open(`<div class="sheet narrow curtain">
       <div class="kicker">Secret briefing ${i + 1} of ${list.length}</div>
       <div class="ph">${face(p)}</div>
-      <h2 id="ov-title">Pass the laptop to ${esc(p.name)}</h2>
-      <p>${esc(p.role)}, ${esc(p.org)}. Everyone else, look away.</p>
-      <div class="row center"><button class="primary" id="me" autofocus>I\u2019m ${esc(p.first)}. Show me</button></div>
+      <h2 id="ov-title">Pass the laptop to ${esc(pn(p) || p.name)}</h2>
+      <p>You play <b>${esc(p.name)}</b>, ${esc(p.role)}, ${esc(p.org)}. Everyone else, look away.</p>
+      <div class="row center"><button class="primary" id="me" autofocus>I\u2019m ${esc(seatPlayers(p.id).length > 1 ? 'on team ' + p.first : whoShort(p))}. Show me</button></div>
     </div>`);
     $('#me').onclick = () => {
       A.click();
@@ -699,10 +749,10 @@
     const humanOwner = ui.humans[owner.id];
     const votes = {};
     let picked = humanOwner ? owner.id : null, decided = false;
-    const token = p => `<button type="button" class="token${p.id === owner.id ? ' owner' : ''}${ui.humans[p.id] ? '' : ' auto'}" data-seat="${p.id}" style="--accent:${p.accent}" aria-label="${esc(p.first)}\u2019s vote token${p.id === owner.id ? ' (decides)' : ''}"><span class="av">${face(p)}</span></button>`;
+    const token = p => `<button type="button" class="token${p.id === owner.id ? ' owner' : ''}${ui.humans[p.id] ? '' : ' auto'}" data-seat="${p.id}" style="--accent:${p.accent}" aria-label="${esc(who(p))} vote token${p.id === owner.id ? ' (decides)' : ''}" title="${esc(who(p))}"><span class="av">${face(p)}</span></button>`;
     open(`<div class="vote" style="--accent:${owner.accent}">
       <div class="v-top"><div class="v-owner">${face(owner)}</div>
-        <div class="grow"><div class="kicker" style="margin:0">${d.clock} · ♛ ${esc(owner.first)} decides${humanOwner ? '' : ' (auto)'}</div><h2 id="ov-title">${esc(d.question)}</h2>
+        <div class="grow"><div class="kicker" style="margin:0">${d.clock} · ♛ ${esc(who(owner))} decides${humanOwner ? '' : ' (computer)'}</div><h2 id="ov-title">${esc(d.question)}</h2>
         <p class="v-sub">Drag your face onto an option. ♛ ${esc(owner.first)}\u2019s vote decides: hold <b>LOCK IN</b>. Everyone who backed the final call earns ★1. No call when the clock runs out: <i>${esc(d.timeout)}</i></p></div>
         <div class="bigclock" id="dclock"><span>${T().decide}</span></div></div>
       <div class="v-opts">${ed.options.map((k, i) => {
@@ -815,14 +865,14 @@
       const o = d.options[r.choice];
       const res = r.result && D.results[r.id + ':' + r.result];
       const bad = r.timedOut || r.result === 'fake' || r.result === 'blowback' || r.result === 'lost';
-      wire(`Vote (${owner.first}): ${r.timedOut ? 'no call, clock ran out' : o.label}${res ? '. ' + res : ''}`, bad ? 'bad' : 'warn', 'users');
+      wire(`Vote, called by ${feedWho(owner)}: ${r.timedOut ? 'no call, clock ran out' : o.label}${res ? '. ' + res : ''}`, bad ? 'bad' : 'warn', 'users');
       crawl(r.timedOut ? 'NO DECISION AS CRISIS DEEPENS' : o.label.toUpperCase());
       (bad ? A.bad : A.good)();
       if (tileEl) flyDeltas(before, center(tileEl));
       renderSeats();
       if (S.over) { setTimeout(endGame, 1300); return; }
       const nVotes = Object.keys(votes).length;
-      const txt = (r.timedOut ? d.timeout : `${owner.first} locked in: ${o.label}.`) + (res ? ' ' + res : '') + (nVotes > 1 ? ` ${backers.length} of ${nVotes - 1} other voices backed it.` : '');
+      const txt = (r.timedOut ? d.timeout : `${who(owner)} locked in: ${o.label}.`) + (res ? ' ' + res : '') + (nVotes > 1 ? ` ${backers.length} of ${nVotes - 1} other voices backed it.` : '');
       $('#verdict').innerHTML = `<div class="verdict2 ${bad ? 'bad' : ''}"><p>${esc(txt)}</p><button class="primary" id="tonext">${ico('dice')} Draw wildcards →</button></div>`;
       $('#tonext').focus();
       autoButton($('#tonext'), 10, showWild);
@@ -911,19 +961,19 @@
         task: () => 'Everyone <b>stand up</b>. Going round the room, say your <b>name</b>, your <b>organisation</b>, and the <b>one thing you\u2019re most afraid of</b>. Sit down when everyone has spoken.',
         real: 'Real incident bridges open with a roll call so everyone knows who owns which decision.', win: { ap: 1 }, winText: '+1 action point for every seat', lose: { trust: -3 }, loseText: 'Trust −3' },
       2: { kind: 'honor', icon: 'doc', title: 'Paper mode', seats: ['hospital'],
-        task: p => `<b>${esc(p.first)}</b>: grab paper and a pen. Write <b>PAPER MODE</b> in huge letters and <b>hold it up</b> for the room. Everyone else: <b>clap three times</b> when you see it.`,
+        task: p => `<b>${esc(who(p))}</b>: grab paper and a pen. Write <b>PAPER MODE</b> in huge letters and <b>hold it up</b> for the room. Everyone else: <b>clap three times</b> when you see it.`,
         real: 'In the 2024 Change Healthcare attack, pharmacies and clinics fell back to paper and phones for weeks.', win: { patients: -40 }, winText: '40 fewer patients harmed', lose: { patients: 40 }, loseText: '40 more patients harmed' },
       3: { kind: 'code', icon: 'money', title: 'Call-back check', seats: ['lab', 'researcher', 'cyber'], to: ['regulator', 'hospital', 'cloud'],
-        task: (p, q) => `A $40M transfer \u201capproved by Halcyon\u201d is waiting. <b>${esc(p.first)}</b> sees a code. Walk over and <b>whisper it</b> to <b>${esc(q.first)}</b>, who types it in. No writing it down.`,
+        task: (p, q) => `A $40M transfer \u201capproved by Halcyon\u201d is waiting. <b>${esc(who(p))}</b> sees a code. Walk over and <b>whisper it</b> to <b>${esc(who(q))}</b>, who types it in. No writing it down.`,
         real: 'Banks stop CEO-fraud by verifying out-of-band: a call back on a known number, never a reply to the request.', win: { fraud: -60 }, winText: 'Transfer blocked: −$60M fraud', lose: { fraud: 80 }, loseText: 'Transfer goes through: +$80M fraud' },
       4: { kind: 'speech', icon: 'mic', title: 'Press conference', seats: ['lab', 'regulator', 'cyber'],
-        task: p => `<b>${esc(p.first)}</b>: <b>stand up</b> and give a 20-second statement to the press (the room) about the ransom. No notes. Then everyone else votes: <b>thumbs up or down</b>.`,
+        task: p => `<b>${esc(who(p))}</b>: <b>stand up</b> and give a 20-second statement to the press (the room) about the ransom. No notes. Then everyone else votes: <b>thumbs up or down</b>.`,
         real: 'Colonial Pipeline\u2019s CEO testified publicly about paying a $4.4M ransom. How leaders talk shapes public trust.', win: {}, winText: 'Each thumb up +2 trust', lose: { trust: -4 }, loseText: 'No statement: trust −4' },
       5: { kind: 'honor', icon: 'zapoff', title: 'Air-gap drill', seat: null,
         task: () => 'Air gap now. Everyone puts their <b>phone face down in one pile</b> in the middle of the table. Nobody touches the pile until the game ends.',
         real: 'Responders cut infected networks off from everything else, sometimes physically, to stop a worm moving.', win: { ap: 1 }, winText: '+1 action point for every seat', lose: { trust: -3 }, loseText: 'Trust −3' },
       6: { kind: 'twokey', icon: 'lock', title: 'Two-person rule', seats: ['cloud', 'cyber', 'lab'], to: ['cyber', 'regulator', 'hospital'],
-        task: (p, q) => `Midnight procedures need two keyholders. <b>${esc(p.first)}</b> and <b>${esc(q.first)}</b>: each <b>hold your key</b> (or press and hold your button) <b>at the same time</b> for 3 seconds.`,
+        task: (p, q) => `Midnight procedures need two keyholders. <b>${esc(who(p))}</b> and <b>${esc(who(q))}</b>: each <b>hold your key</b> (or press and hold your button) <b>at the same time</b> for 3 seconds.`,
         real: 'Critical systems use two-person integrity: no single person can launch, wipe or shut down alone.', win: { trust: 4 }, winText: 'Trust +4', lose: { trust: -6 }, loseText: 'Trust −6' }
     };
     return F[round];
@@ -932,7 +982,7 @@
     if (ui.opsTimer) ui.opsTimer.hold = true;
     const prev = ui.phase;
     const f = { kind: 'twokey', icon: 'power', title: 'Kill switch: two keys', seats: ['lab'], to: ['cloud', 'cyber', 'researcher', 'regulator', 'hospital'],
-      task: (p, q) => `Nobody pulls the global kill switch alone. <b>${esc(p.first)}</b> and <b>${esc(q.first)}</b>: hold your keys <b>at the same time</b> for 3 seconds to authorise. Or let go and walk away.`,
+      task: (p, q) => `Nobody pulls the global kill switch alone. <b>${esc(who(p))}</b> and <b>${esc(who(q))}</b>: hold your keys <b>at the same time</b> for 3 seconds to authorise. Or let go and walk away.`,
       real: 'Two-person integrity: the most dangerous switches need two people to turn them.', win: {}, winText: 'Authorised', lose: {}, loseText: 'Not authorised. The card is not played.' };
     runField(f, ok => {
       setPhase(prev === 'flash' ? 'ops' : prev);
@@ -944,7 +994,8 @@
     if (!gate) { stopAllTimers(); setPhase('field'); }
     const h = humanList();
     const p = f.seats ? pickSeat(f.seats) : null;
-    const q = f.to ? (pickSeat(f.to.filter(x => !p || x !== p.id)) || h.find(x => !p || x.id !== p.id) || p) : null;
+    const others = h.filter(x => !p || (x.id !== p.id && !sharePlayer(x, p)));
+    const q = f.to ? (f.to.map(id => others.find(x => x.id === id)).find(Boolean) || others[0] || pickSeat(f.to.filter(x => !p || x !== p.id)) || h.find(x => !p || x.id !== p.id) || p) : null;
     let finished = false;
     A.alarm();
     open(`<div class="field" role="alertdialog" aria-labelledby="ov-title">
@@ -966,7 +1017,7 @@
       ui.fields.push({ round: S.round, title: f.title, ok });
       (ok ? A.good : A.bad)();
       act.innerHTML = `<div class="fresult ${ok ? 'good' : 'bad'}">${ok ? '✓ ORDER COMPLETE' : '✗ ORDER FAILED'}</div>`;
-      wire(`Field order: ${f.title} ${ok ? 'complete' : 'failed'}`, ok ? 'good' : 'bad', f.icon);
+      wire(`Field order: ${f.title} ${ok ? 'complete' : 'failed'}${[p, q].filter(Boolean).length ? ' (' + [...new Set([p, q].filter(Boolean).map(x => pn(x) || x.first))].join(', ') + ')' : ''}`, ok ? 'good' : 'bad', f.icon);
       flyDeltas(before, center(act));
       renderSeats(); renderHand();
       if (S.over) { setTimeout(endGame, 1200); return; }
@@ -979,10 +1030,10 @@
       $('#fdone').onclick = () => finish(true);
       $('#fdone').focus();
     } else if (f.kind === 'speech') {
-      act.innerHTML = `<button class="primary" id="fspeak" style="min-height:60px;font-size:18px">${ico('mic')} ${esc(p.first)} starts speaking</button>`;
+      act.innerHTML = `<button class="primary" id="fspeak" style="min-height:60px;font-size:18px">${ico('mic')} ${esc(whoShort(p))} starts speaking</button>`;
       $('#fspeak').focus();
       $('#fspeak').onclick = () => {
-        act.innerHTML = `<div class="bigclock" id="sclock" style="--cc:#ffd166"><span>20</span></div><p style="font-size:18px;margin:0">${esc(p.first)} has the floor…</p><button id="fstop">Finished early</button>`;
+        act.innerHTML = `<div class="bigclock" id="sclock" style="--cc:#ffd166"><span>20</span></div><p style="font-size:18px;margin:0">${esc(whoShort(p))} has the floor…</p><button id="fstop">Finished early</button>`;
         const st = new Timer(20, { show: false, clock: '#sclock', end: votesUi });
         $('#fstop').onclick = () => { st.stop(); votesUi(); };
       };
@@ -1003,7 +1054,7 @@
       }
     } else if (f.kind === 'code') {
       const code = String(1000 + Math.floor(Math.random() * 9000));
-      act.innerHTML = `<button class="primary" id="fsee" style="min-height:60px;font-size:17px">${ico('eye')} I\u2019m ${esc(p.first)}. Everyone else look away. Show the code</button>`;
+      act.innerHTML = `<button class="primary" id="fsee" style="min-height:60px;font-size:17px">${ico('eye')} I\u2019m ${esc(whoShort(p))}. Everyone else look away. Show the code</button>`;
       $('#fsee').focus();
       $('#fsee').onclick = () => {
         act.innerHTML = `<div class="codebox" aria-live="polite">${code}</div><p style="width:100%;text-align:center;margin:0">Memorise it. Hiding in <b id="hidein">4</b>…</p>`;
@@ -1013,7 +1064,7 @@
       function pad() {
         if (finished) return;
         let typed = '', tries = 3;
-        act.innerHTML = `<p style="width:100%;text-align:center;margin:0;font-size:17px">${esc(p.first)}: go and whisper it. <b>${esc(q.first)}</b>: type it.</p>
+        act.innerHTML = `<p style="width:100%;text-align:center;margin:0;font-size:17px">${esc(whoShort(p))}: go and whisper it. <b>${esc(who(q))}</b>: type it.</p>
           <div class="codebox" id="cbox">····</div>
           <div class="keypad">${[1, 2, 3, 4, 5, 6, 7, 8, 9, '⌫', 0, '✓'].map(k => `<button type="button" data-k="${k}" aria-label="${k === '⌫' ? 'Delete' : k === '✓' ? 'Submit' : k}">${k}</button>`).join('')}</div>`;
         const show = () => { $('#cbox').textContent = (typed + '····').slice(0, 4); };
@@ -1040,9 +1091,9 @@
       const held = { a: false, b: false };
       let prog = 0;
       act.innerHTML = `<div class="twokey">
-        <button type="button" class="keyhold" id="ka" style="--accent:${p.accent}"><span>${esc(p.first)}<small>hold ${p.key}</small></span></button>
+        <button type="button" class="keyhold" id="ka" style="--accent:${p.accent}"><span>${esc(whoShort(p))}<small>hold ${p.key}</small></span></button>
         <span style="font:900 24px var(--mono);color:#2ee6a6">+</span>
-        <button type="button" class="keyhold" id="kb" style="--accent:${q.accent}"><span>${esc(q.first)}<small>hold ${q.key === p.key ? 'Space' : q.key}</small></span></button></div>
+        <button type="button" class="keyhold" id="kb" style="--accent:${q.accent}"><span>${esc(whoShort(q))}<small>hold ${q.key === p.key ? 'Space' : q.key}</small></span></button></div>
         ${gate ? '<button id="fcancel">Walk away</button>' : ''}`;
       const setHeld = (w, v) => { held[w] = v; $('#k' + w).classList.toggle('down', v); };
       ['a', 'b'].forEach(w => {
@@ -1141,7 +1192,7 @@
       const p = byId[h.seat];
       const a = actDef(h.seat, h.action);
       const c = U.cards[h.seat][h.action];
-      wire(`${p.first} (auto): ${c.name}${a.target === 'node' ? ' → ' + nodeName(h.target) : ''}${a.target === 'channel' ? ' (' + D.channels[h.target].label + ')' : ''}`, 'act', c.icon);
+      wire(`${pn(p) ? who(p) + ' (auto)' : feedWho(p)}: ${c.name}${a.target === 'node' ? ' → ' + nodeName(h.target) : ''}${a.target === 'channel' ? ' (' + D.channels[h.target].label + ')' : ''}`, 'act', c.icon);
       if (a.target === 'node') { board.sweep(h.target); const n = S.nodes[h.target]; if (n.infected && n.detected) board.stamp(h.target, 'INFECTED!', '#ff3d7f'); else if (!n.infected && c.kind === 'cure') board.burst(h.target, '#7dffb0', 20); }
       if (c.kind === 'wave') board.wave(h.target || c.channel);
       if (c.kind === 'sonar') board.sonar('#c792ea');
@@ -1211,7 +1262,7 @@
       <div class="fuse"><i id="fuse"></i><b id="fsec">${T().flash}s</b></div>
       ${opts.map((k, i) => `<button type="button" class="sopt ${pos[i]}" data-opt="${k}" ${human ? '' : 'disabled'}><span class="dir">${arrow[pos[i]]} ${i + 1}</span><b>${esc(t.options[k].label.replace(/\{node\}/g, nm))}</b><span class="chips">${(fu.options[k] || []).map(chip).join('')}</span></button>`).join('')}
       <div class="scard" id="scard" tabindex="0" style="--accent:${owner.accent}" aria-label="Flash call for ${esc(owner.first)}. Swipe or press an arrow key.">
-        <div class="s-band">⚡ FLASH · FOR ${esc(owner.first.toUpperCase())}</div>
+        <div class="s-band">⚡ FLASH · FOR ${esc(who(owner).toUpperCase())}</div>
         <div class="s-ico">${ico(fu.icon)}</div><h2 id="ov-title">${esc(t.title)}</h2><p>${esc(text)}</p>
         <div class="s-who"><span>${face(owner)}</span>${human ? 'Swipe the card, or press ← → ↑' : esc(owner.first) + ' (auto) is deciding…'}</div></div>
       <p class="s-help">No answer when the fuse burns out: ${esc(t.options[E.FLASHES[f.id].timeout].label.replace(/\{node\}/g, nm))}</p></div>`, 'flashmode');
@@ -1227,7 +1278,7 @@
       const before = snap();
       const res = E.resolveFlash(S, key);
       const o = t.options[res.choice];
-      const line = `FLASH (${owner.first}): ${res.timedOut ? 'too slow, so ' : ''}${o.label.replace(/\{node\}/g, nm)}`;
+      const line = `FLASH, ${feedWho(owner)}: ${res.timedOut ? 'too slow, so ' : ''}${o.label.replace(/\{node\}/g, nm)}`;
       wire(line, res.timedOut ? 'bad' : 'warn', fu.icon);
       (res.timedOut ? A.bad : A.good)();
       setTimeout(() => {
@@ -1328,7 +1379,7 @@
       <div class="sbars">${METERS.map(k => `<div class="sbar"><span>${ico(GICON[k])} ${esc(D.redlines[k].label)}</span>
         <span class="track" aria-hidden="true"><i class="prev" style="width:${Math.min(100, before[k] / E.REDLINES[k] * 100)}%"></i><i class="now" data-w="${Math.min(100, S.meters[k] / E.REDLINES[k] * 100)}" style="width:${Math.min(100, before[k] / E.REDLINES[k] * 100)}%"></i></span>
         <b data-k="${k}" data-from="${before[k]}" data-to="${S.meters[k]}">${fmt(k, before[k])}</b></div>`).join('')}</div>
-      <div class="spts" aria-label="Points this period">${seats.map((p, i) => `<div class="spt" style="--accent:${p.accent};--i:${i}"><span class="av">${face(p)}</span>${esc(p.first)}<span class="plus${report.points[p.id] ? '' : ' zero'}">+${report.points[p.id]}★</span></div>`).join('')}</div>
+      <div class="spts" aria-label="Points this period">${seats.map((p, i) => `<div class="spt" style="--accent:${p.accent};--i:${i}"><span class="av">${face(p)}</span>${esc(whoShort(p))}<span class="plus${report.points[p.id] ? '' : ' zero'}">+${report.points[p.id]}★</span></div>`).join('')}</div>
       <ul class="notes">${notes.map(([ic, t]) => `<li>${ico(ic)}<span>${esc(t)}</span></li>`).join('')}</ul>
       <div class="row end"><button class="primary" id="next" autofocus>Next: ${E.CLOCK[S.round]} →</button></div>
     </div>`);
@@ -1387,11 +1438,11 @@
       ${ranked.map(p => {
         const sec = o.secrets[p.id];
         const win = o.winners.includes(p.id);
-        return `<tr class="${win ? 'win' : ''}"><td><div class="who"><span class="ph">${face(p)}</span><span><b>${esc(p.name)}</b>${win ? ' 🏆' : ''}${ui.humans[p.id] ? '' : ' <small style="color:var(--faint)">(auto)</small>'}<br><small style="color:var(--muted)">${esc(p.org)}</small></span></div></td>
+        return `<tr class="${win ? 'win' : ''}"><td><div class="who"><span class="ph">${face(p)}</span><span><b>${esc(p.name)}</b>${win ? ' 🏆' : ''}<br><small style="color:var(--gold)">${pn(p) ? esc(pn(p)) : 'Computer'}</small><br><small style="color:var(--muted)">${esc(p.org)}</small></span></div></td>
           <td>${esc(p.secret)}<br><span class="${sec.met ? 'met' : 'missed'}">${sec.met ? 'Met: +' + sec.points : 'Missed'}</span></td>
           <td class="num">${S.scores[p.id]}</td><td class="num">${o.kind === 'collapse' ? '<s>' + o.final[p.id] + '</s>' : o.final[p.id]}</td></tr>`;
       }).join('')}</tbody></table>
-      <p>${o.kind === 'collapse' ? 'No winner.' : 'Winner: ' + o.winners.map(w => esc(byId[w].name)).join(' and ') + '.'}</p>
+      <p>${o.kind === 'collapse' ? 'No winner.' : 'Winner: ' + o.winners.map(w => esc(who(byId[w]))).join(' and ') + '.'}</p>
       <div class="row end"><button id="look">Look at the board</button><button id="dl">Download play log</button><button id="again">Play again</button><button class="primary" id="debrief" autofocus>Debrief: what was real →</button></div>
     </div>`);
     $('#debrief').onclick = showDebrief;

@@ -91,8 +91,11 @@
       for (const n of nodes) {
         const [x, y] = toScreen(n.x, n.y);
         const d = Math.hypot(x - sx, y - sy);
-        const r = Math.max(14, nodeRadius(n) + 6);
-        if (d < r && d < bd) { bd = d; best = n; }
+        // generous hit area (44px+), and live targets reach further while a card is armed
+        const isT = targets && targets.has(n.id);
+        const r = Math.max(22, nodeRadius(n) + 10) + (isT ? 12 : 0);
+        const score = isT ? d - 14 : d;
+        if (d < r && score < bd) { bd = score; best = n; }
       }
       return best;
     }
@@ -106,7 +109,7 @@
         pinch = { d: Math.hypot(p1[0] - p2[0], p1[1] - p2[1]), zoom };
         drag = null;
       } else {
-        drag = { x: e.clientX, y: e.clientY, px: panX, py: panY, moved: false };
+        drag = { x: e.clientX, y: e.clientY, px: panX, py: panY, moved: false, slop: e.pointerType === 'mouse' ? 8 : 14 };
       }
     });
     canvas.addEventListener('pointermove', e => {
@@ -120,7 +123,7 @@
       }
       if (drag) {
         const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-        if (Math.abs(dx) + Math.abs(dy) > 5) drag.moved = true;
+        if (Math.hypot(dx, dy) > drag.slop) drag.moved = true;
         if (drag.moved) { panX = drag.px + dx / scale(); panY = drag.py + dy / scale(); }
       }
       const h = hitTest(sx, sy);

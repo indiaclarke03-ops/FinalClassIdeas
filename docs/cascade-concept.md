@@ -26,7 +26,7 @@ The debrief shows all twelve cases with sources and marks the ones your table ac
 
 ## Who plays
 
-- **Our class:** 3–6 players around one big screen, about 50 minutes plus debrief. The computer plays any empty seats.
+- **Our class:** 1–12 players around one big screen, about 50 minutes plus debrief. In setup, use − and + to set how many people are playing, type each person’s name and pick their character. With more than six people, two or more players share a character as a team. The computer plays any character nobody picked. The game then uses real names throughout: on the seat tabs, the briefing hand-offs ("Pass the laptop to Sam & Priya"), the live feed, the votes, the field orders and the final scores. Names are remembered on that computer for the next game.
 - **Final Boss:** CASCADE emits the shared `level:complete` result (see [specification.md](../specification.md) §3).
 
 ## The six decision makers (all fictional)
