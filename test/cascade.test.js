@@ -3,9 +3,43 @@ const test = require('node:test');
 const assert = require('node:assert');
 const E = require('../cascade/engine.js');
 
-function play(seed, policy) {
+const POLICY = {
+  none: { dilemma: () => null, act: () => {}, flash: () => null },
+  auto: { dilemma: s => E.autoDilemma(s), act: s => E.SEATS.forEach(p => E.autoPlay(s, p)), flash: s => E.autoFlash(s) },
+  lockdown: {
+    dilemma: s => E.DILEMMAS[s.round].options[0],
+    act: s => {
+      for (const n of s.nodes) {
+        if (['energy', 'public'].includes(n.sector)) E.doAction(s, 'cyber', 'shutdown', n.id);
+        if (n.sector === 'health') E.doAction(s, 'hospital', 'isolate', n.id);
+        if (n.sector === 'finance') E.doAction(s, 'regulator', 'freezeBank', n.id);
+      }
+      E.doAction(s, 'cloud', 'throttle');
+      E.doAction(s, 'lab', 'killswitch');
+    },
+    flash: s => E.FLASHES[s.flash.id].options[0]
+  }
+};
+
+function play(seed, pol, difficulty) {
+  const s = E.createGame({ seed, difficulty: difficulty || 'standard' });
+  while (!s.over) {
+    E.startRound(s); if (s.over) break;
+    E.resolveDilemma(s, pol.dilemma(s)); if (s.over) break;
+    for (let t = 0; t < E.TICKS && !s.over; t++) {
+      if (t === 1 || t === 7) pol.act(s);
+      const r = E.tick(s);
+      if (r.flash && r.flash.owner && !r.flash.done) E.resolveFlash(s, pol.flash(s));
+    }
+    if (!s.over) E.endRound(s);
+  }
+  return s;
+}
+
+function opsGame(seed) {
   const s = E.createGame({ seed });
-  while (!s.over) { E.startRound(s); E.resolveRound(s, policy(s)); }
+  E.startRound(s);
+  E.resolveDilemma(s, E.DILEMMAS[1].options[0]);
   return s;
 }
 
@@ -18,82 +52,153 @@ test('world has 72 organisations across 6 sectors and a detected patient zero', 
   assert.ok(s.edges.length > 72);
 });
 
-test('same seed and same orders give the same game', () => {
-  const pol = s => ({ lab: { action: 'patch', param: 'docs' }, cyber: { action: 'sensors' } });
-  const a = play(99, pol), b = play(99, pol);
+test('same seed and same play give the same game', () => {
+  const a = play(99, POLICY.auto), b = play(99, POLICY.auto);
   assert.deepStrictEqual(a.outcome, b.outcome);
-  assert.strictEqual(a.harm, b.harm);
+  assert.deepStrictEqual(a.meters, b.meters);
 });
 
-test('doing nothing collapses the world', () => {
-  let collapses = 0;
-  for (let i = 1; i <= 50; i++) if (play(i, () => ({})).outcome.kind === 'collapse') collapses++;
-  assert.ok(collapses >= 45, `expected near-certain collapse, got ${collapses}/50`);
+test('doing nothing loses: a red line breaks', () => {
+  for (let i = 1; i <= 30; i++) {
+    const s = play(i, POLICY.none);
+    assert.strictEqual(s.outcome.kind, 'collapse', 'seed ' + i);
+  }
 });
 
-test('locking everything down also collapses: shutdowns cause harm too', () => {
-  const lock = s => ({ hospital: { action: 'isolate' }, regulator: { action: 'halt' }, cloud: { action: 'throttle' },
-    cyber: { action: 'shutdown', param: E.SECTORS[s.round % 6] }, lab: { action: 'patch', param: s.dominant }, researcher: { action: 'tool' } });
-  let collapses = 0;
-  for (let i = 1; i <= 30; i++) if (play(i, lock).outcome.kind === 'collapse') collapses++;
-  assert.ok(collapses >= 25, `lockdown should usually fail, got ${collapses}/30`);
+test('locking everything down also loses: shutdowns cause harm too', () => {
+  for (let i = 1; i <= 30; i++) assert.strictEqual(play(i, POLICY.lockdown).outcome.kind, 'collapse', 'seed ' + i);
 });
 
-test('the adversary shifts away from filtered channels', () => {
-  const s = E.createGame({ seed: 5 });
+test('competent play survives sometimes, and drill is easier than crisis', () => {
+  const rate = d => { let w = 0; for (let i = 1; i <= 150; i++) if (play(i, POLICY.auto, d).outcome.kind !== 'collapse') w++; return w / 150; };
+  const drill = rate('drill'), std = rate('standard'), crisis = rate('crisis');
+  assert.ok(std > 0.15 && std < 0.85, 'standard survival ' + std);
+  assert.ok(drill > crisis, `drill ${drill} vs crisis ${crisis}`);
+});
+
+test('actions need operations phase and action points', () => {
+  const s = E.createGame({ seed: 3 });
   E.startRound(s);
-  const before = s.weights.docs;
-  E.resolveRound(s, { lab: { action: 'patch', param: 'docs' } });
-  assert.ok(s.weights.docs < before, 'docs weight should fall after docs is patched');
+  assert.strictEqual(E.doAction(s, 'lab', 'investigate', 0).ok, false);
+  E.resolveDilemma(s, 'yank');
+  assert.strictEqual(s.phase, 'ops');
+  const node = s.nodes.find(n => n.sector === 'logistics').id;
+  assert.ok(E.doAction(s, 'lab', 'investigate', node).ok);
+  assert.ok(E.doAction(s, 'lab', 'investigate', node).ok);
+  assert.ok(E.doAction(s, 'lab', 'investigate', node).ok);
+  assert.strictEqual(s.ap.lab, 0);
+  assert.strictEqual(E.doAction(s, 'lab', 'investigate', node).ok, false);
+});
+
+test('seats can only act on organisations in their domain', () => {
+  const s = opsGame(4);
+  const health = s.nodes.find(n => n.sector === 'health').id;
+  const finance = s.nodes.find(n => n.sector === 'finance').id;
+  assert.ok(E.doAction(s, 'hospital', 'isolate', health).ok);
+  assert.strictEqual(E.doAction(s, 'hospital', 'isolate', finance).ok, false);
+  assert.ok(E.doAction(s, 'researcher', 'investigate', finance).ok);
 });
 
 test('once-only actions cannot be repeated', () => {
-  const s = E.createGame({ seed: 3 });
-  E.startRound(s);
-  E.resolveRound(s, { lab: { action: 'killswitch' } });
-  assert.strictEqual(E.isAvailable(s, 'lab', 'killswitch'), false);
-  E.startRound(s);
-  const r = E.resolveRound(s, { lab: { action: 'killswitch' } });
-  assert.strictEqual(r.orders.lab.action, 'pass');
-  assert.strictEqual(r.orders.lab.refused, 'killswitch');
+  const s = opsGame(5);
+  assert.ok(E.doAction(s, 'regulator', 'mandate').ok);
+  s.ap.regulator = 3;
+  assert.strictEqual(E.doAction(s, 'regulator', 'mandate').ok, false);
 });
 
-test('kill switch stops all spread that round', () => {
-  const s = E.createGame({ seed: 11 });
-  E.startRound(s);
-  const r = E.resolveRound(s, { lab: { action: 'killswitch' } });
-  assert.strictEqual(r.transmissions.length, 0);
+test('kill switch stops all spread for the rest of the period', () => {
+  const s = opsGame(6);
+  s.ap.lab = 3;
+  assert.ok(E.doAction(s, 'lab', 'killswitch').ok);
+  const before = s.nodes.filter(n => n.infected).length;
+  for (let t = 0; t < E.TICKS; t++) { const r = E.tick(s); assert.strictEqual(r.transmissions.length, 0); if (r.flash && r.flash.owner) E.resolveFlash(s, null); }
+  assert.ok(s.nodes.filter(n => n.infected).length <= before);
 });
 
-test('publishing before Halcyon discloses exposes the lab', () => {
-  const s = E.createGame({ seed: 2 });
+test('the worm shifts away from filtered channels', () => {
+  const s = opsGame(7);
+  const before = s.weights.docs;
+  s.filters.docs = 0.9;
+  for (let t = 0; t < E.TICKS; t++) { const r = E.tick(s); if (r.flash && r.flash.owner) E.resolveFlash(s, null); }
+  E.endRound(s);
+  assert.ok(s.weights.docs < before, `docs weight ${before} -> ${s.weights.docs}`);
+});
+
+test('an unanswered decision falls back to its timeout default', () => {
+  const s = E.createGame({ seed: 8 });
   E.startRound(s);
-  const r = E.resolveRound(s, { researcher: { action: 'publish' } });
-  assert.ok(s.flags.labExposed);
-  assert.ok(r.events.some(e => e.kind === 'lab-exposed'));
-  const s2 = E.createGame({ seed: 2 });
-  E.startRound(s2);
-  E.resolveRound(s2, { researcher: { action: 'publish' }, lab: { action: 'disclose' } });
-  assert.ok(!s2.flags.labExposed, 'same-round disclosure is not exposure');
+  const r = E.resolveDilemma(s, null);
+  assert.ok(r.timedOut);
+  assert.strictEqual(r.choice, E.DILEMMAS[1].timeout);
 });
 
 test('collapse voids winners; survival names at least one', () => {
-  const dead = play(1, () => ({}));
-  assert.strictEqual(dead.outcome.kind, 'collapse');
-  assert.deepStrictEqual(dead.outcome.winners, []);
-  const smart = s => ({ lab: { action: s.round === 1 ? 'disclose' : 'patch', param: s.dominant }, hospital: { action: s.round % 2 ? 'share' : 'restore' },
-    cyber: { action: 'sensors' }, cloud: { action: s.round % 2 ? 'quarantine' : 'egress' }, regulator: { action: s.round === 2 ? 'breakers' : 'reassure' },
-    researcher: { action: s.round === 1 ? 'coordinate' : (s.round === 4 ? 'publish' : 'tool') } });
-  let found = false;
-  for (let i = 1; i <= 30 && !found; i++) { const s = play(i, smart); if (s.outcome.kind === 'survived') { found = true; assert.ok(s.outcome.winners.length >= 1); } }
-  assert.ok(found, 'cooperative play should survive in some seeds');
+  let sawWin = false, sawCollapse = false;
+  for (let i = 1; i <= 40; i++) {
+    const s = play(i, POLICY.auto);
+    if (s.outcome.kind === 'collapse') { sawCollapse = true; assert.deepStrictEqual(s.outcome.winners, []); }
+    else { sawWin = true; assert.ok(s.outcome.winners.length >= 1); }
+  }
+  assert.ok(sawWin && sawCollapse);
 });
 
 test('level result matches the Final Boss interface', () => {
-  const s = play(4, () => ({ cloud: { action: 'egress' } }));
+  const s = play(11, POLICY.auto);
   const r = E.levelResult(s);
   assert.strictEqual(r.level, 'cascade');
-  assert.ok(r.outcome && r.adversaryMemory && Array.isArray(r.decisions));
-  assert.strictEqual(r.decisions.length, s.round);
-  E.CHANNELS.forEach(c => assert.ok(c in r.adversaryMemory));
+  assert.ok(r.outcome && r.outcome.grade);
+  assert.deepStrictEqual(Object.keys(r.adversaryMemory).sort(), E.CHANNELS.slice().sort());
+  assert.ok(Array.isArray(r.decisions) && r.decisions.length > 0);
+});
+
+test('wildcard draft: three distinct cards, deterministic per seed', () => {
+  const a = opsGame(21), b = opsGame(21);
+  const ha = E.drawWildcards(a), hb = E.drawWildcards(b);
+  assert.deepStrictEqual(ha, hb);
+  assert.strictEqual(new Set(ha).size, 3);
+  ha.forEach(k => assert.ok(E.WILDCARDS[k]));
+});
+
+test('an unpicked wildcard is still played: fate chooses from the hand', () => {
+  const s = opsGame(22);
+  const hand = E.drawWildcards(s);
+  const r = E.playWildcard(s, null);
+  assert.ok(r.timedOut && hand.includes(r.id));
+  assert.strictEqual(s.mods.wild, r.id);
+});
+
+test('overclock adds an action point to every seat; gamble flips a coin', () => {
+  const s = opsGame(23);
+  s.wildHand = ['overclock', 'gamble', 'campaign'];
+  E.playWildcard(s, 'overclock');
+  E.SEATS.forEach(p => assert.strictEqual(s.ap[p], 4));
+  s.wildHand = ['gamble', 'campaign', 'hotfix'];
+  const r = E.playWildcard(s, 'gamble');
+  assert.ok(r.coin === 'heads' || r.coin === 'tails');
+});
+
+test('honeypot catches the next transmissions the moment they happen', () => {
+  let caught = 0;
+  for (let seed = 30; seed < 60 && !caught; seed++) {
+    const s = opsGame(seed);
+    s.wildHand = ['honeypot', 'campaign', 'hotfix'];
+    E.playWildcard(s, 'honeypot');
+    for (let t = 0; t < E.TICKS; t++) {
+      const r = E.tick(s);
+      r.transmissions.filter(x => x.caught).forEach(x => { caught++; assert.ok(s.nodes[x.to].detected); assert.ok(x.visible); });
+      if (r.flash && r.flash.owner) E.resolveFlash(s, null);
+    }
+  }
+  assert.ok(caught > 0);
+});
+
+test('field orders adjust meters (never below zero) and are logged', () => {
+  const s = opsGame(24);
+  E.adjust(s, { fraud: -500, trust: 3, ap: 1 }, 'call-back check');
+  assert.strictEqual(s.meters.fraud, 0);
+  assert.strictEqual(s.ap.lab, 4);
+  assert.ok(s.history.some(h => h.type === 'field'));
+  const before = s.scores.cyber;
+  E.award(s, 'cyber', 1, 0, 'backed the call');
+  assert.strictEqual(s.scores.cyber, before + 1);
 });

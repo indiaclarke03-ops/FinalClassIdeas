@@ -1,7 +1,15 @@
-/* CASCADE — game engine.
- * Pure state + rules, no DOM. Runs in the browser (window.CascadeEngine)
- * and in Node for tests (module.exports). State is plain JSON, so a game
- * can be saved, replayed or exported as a play log.
+/* CASCADE v2 — game engine.
+ * Pure rules, no DOM. Works in the browser (window.CascadeEngine) and in Node
+ * (module.exports) for tests. State is plain JSON with a seeded RNG inside it,
+ * so a session can be replayed exactly.
+ *
+ * Shape of a round:
+ *   startRound()        overnight spread + scripted alert
+ *   resolveDilemma()    the round's big decision, owned by one seat
+ *   doAction() / tick() real-time operations: seats spend action points while
+ *                        the worm spreads one tick at a time
+ *   resolveFlash()      a 20-second emergency call that interrupts operations
+ *   endRound()          adaptation, mandates, red-line check
  */
 (function (root, factory) {
   const api = factory();
@@ -12,19 +20,26 @@
 
   const CHANNELS = ['docs', 'email', 'code', 'api', 'web'];
   const SECTORS = ['health', 'finance', 'logistics', 'energy', 'public', 'cloud'];
+  const SEATS = ['lab', 'hospital', 'cyber', 'cloud', 'regulator', 'researcher'];
   const CLOCK = ['T+0h', 'T+6h', 'T+12h', 'T+24h', 'T+48h', 'T+72h'];
-  const PERSONAS = ['lab', 'hospital', 'cyber', 'cloud', 'regulator', 'researcher'];
-  // Orders resolve in this fixed sequence, so the order a clerk types never matters.
-  const RESOLVE_ORDER = ['researcher', 'regulator', 'lab', 'cloud', 'hospital', 'cyber'];
-  const COLLAPSE = 100;
-  const NODES_PER_SECTOR = 12;
-  const BASE_SPREAD = 0.18;
-  const TICKS = 3;
-  // How much harm one offline node causes per round. Shutting things down is not free.
-  const OFFLINE_WEIGHT = { health: 1.2, finance: 0.8, energy: 0.8, cloud: 0.9, public: 0.6, logistics: 0.5 };
-  const CENTERS = { health: [20, -150], finance: [38, -85], logistics: [6, -18], energy: [-24, 48], public: [30, 112] };
+  const TICKS = 15;            // spread ticks per operations phase
+  const OVERNIGHT = 3;         // hidden ticks between operational periods
+  const AP = 3;                // action points per seat per round
+  const PER_SECTOR = 12;
+  const REDLINES = { fraud: 2000, patients: 2500, households: 4500 }; // $M, people, thousands of households
+  const ESCALATION = [0.6, 0.8, 0.95, 1.05, 1.2, 1.35];
+  const DIFFICULTY = {
+    drill:    { spread: 0.8, damage: 0.8 },
+    standard: { spread: 1.0, damage: 1.0 },
+    crisis:   { spread: 1.2, damage: 1.15 }
+  };
+  // What the seats own. Targeted actions are limited to these sectors unless stated.
+  const DOMAIN = {
+    lab: ['logistics', 'cloud'], hospital: ['health'], cyber: ['energy', 'public'],
+    cloud: ['cloud'], regulator: ['finance'], researcher: SECTORS
+  };
 
-  // ---------- deterministic RNG stored in state ----------
+  // ---------- RNG stored in state ----------
   function rand(s) {
     let t = (s.rs = (s.rs + 0x6d2b79f5) | 0);
     t = Math.imul(t ^ (t >>> 15), 1 | t);
@@ -33,130 +48,155 @@
   }
   const pick = (s, arr) => arr[Math.floor(rand(s) * arr.length)];
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-
-  function angDist(a, b) {
-    const r = Math.PI / 180;
-    const la1 = a.lat * r, la2 = b.lat * r, dl = (b.lon - a.lon) * r;
-    return Math.acos(clamp(Math.sin(la1) * Math.sin(la2) + Math.cos(la1) * Math.cos(la2) * Math.cos(dl), -1, 1));
-  }
+  const round1 = v => Math.round(v * 10) / 10;
 
   // ---------- world ----------
   function createGame(opts) {
     opts = opts || {};
     const seed = (opts.seed == null ? Math.floor(Math.random() * 1e9) : opts.seed) >>> 0;
     const names = opts.names || {};
+    const difficulty = DIFFICULTY[opts.difficulty] ? opts.difficulty : 'standard';
     const s = {
-      version: 1,
-      seed,
-      rs: seed,
-      round: 0,
-      maxRounds: CLOCK.length,
-      harm: 0,
+      version: 2, seed, rs: seed, difficulty,
+      round: 0, tick: 0, phase: 'setup',
+      meters: { fraud: 0, patients: 0, households: 0 },
+      roundMeters: { fraud: 0, patients: 0, households: 0 },
       trust: 60,
       filters: { docs: 0, email: 0, code: 0, api: 0, web: 0 },
-      weights: { docs: 0.4, email: 0.24, code: 0.14, api: 0.12, web: 0.1 },
-      dominant: 'docs',
-      nodes: [],
-      edges: [],
+      weights: { docs: 0.22, email: 0.16, code: 0.34, api: 0.16, web: 0.12 },
+      dominant: 'code',
+      nodes: [], edges: [],
+      ap: {}, scores: {}, used: {},
+      mods: null,
       flags: {
-        disclosedRound: 0, forcedDisclosure: false, publishedRound: 0, labExposed: false,
-        killUsed: false, halted: false, attributed: false, sampleRetained: false, sampleLeaked: false,
-        coordinatedUntil: 0, manualUntil: 0, reassureRound: 0, surge: false, vectorKnown: false
+        disclosedRound: 0, forcedDisclosure: false, publishedRound: 0, labExposed: false, silentFix: false, denied: false,
+        killUsed: false, nationalFreeze: false, attributed: false, sampleRetained: false, sampleLeaked: false,
+        coordinatedUntil: 0, manualUntil: 0, briefingRound: 0, knowsRoute: false, vectorKnown: false,
+        paid: false, traced: false, hackback: false, partner: false, blackout: false, midnight: null,
+        spreadMult: 1
       },
-      used: {},           // once-only actions: "persona.action" -> round
-      scores: { lab: 0, hospital: 0, cyber: 0, cloud: 0, regulator: 0, researcher: 0 },
-      history: [],
-      over: false,
-      outcome: null
+      dilemma: null, flash: null,
+      history: [], log: [],
+      over: false, outcome: null
     };
+    SEATS.forEach(p => { s.scores[p] = 0; s.ap[p] = 0; });
 
     let id = 0;
     for (const sector of SECTORS) {
       const list = names[sector] || [];
-      for (let i = 0; i < NODES_PER_SECTOR; i++) {
-        let lat, lon;
-        if (sector === 'cloud') {
-          lat = (rand(s) - 0.5) * 110;
-          lon = rand(s) * 360 - 180;
-        } else {
-          const c = CENTERS[sector];
-          lat = clamp(c[0] + (rand(s) - 0.5) * 46, -70, 72);
-          lon = c[1] + (rand(s) - 0.5) * 60;
-        }
+      for (let i = 0; i < PER_SECTOR; i++) {
         s.nodes.push({
-          id: id++, sector, name: list[i] || sector + '-' + i, lat, lon,
-          infected: false, everInfected: false, detected: false, offline: 0, hardened: 0,
-          infectedRound: null, detectedRound: null
+          id: id++, sector, name: list[i] || sector + '-' + i,
+          size: i < 3 ? 3 : (i < 7 ? 2 : 1),          // big institutions first
+          infected: false, everInfected: false, detected: false, detectedTick: null,
+          offline: 0, hardened: 0, verifiedRound: 0, infectedAt: null
         });
       }
     }
-
+    // Links: each organisation trades with sector peers, one cloud region and sometimes another sector.
     const seen = new Set();
-    const link = (a, b, channel) => {
+    const link = (a, b, ch) => {
       if (a === b) return;
-      const key = a < b ? a + '-' + b : b + '-' + a;
-      if (seen.has(key)) return;
-      seen.add(key);
-      s.edges.push({ a: Math.min(a, b), b: Math.max(a, b), channel });
+      const k = a < b ? a + '-' + b : b + '-' + a;
+      if (seen.has(k)) return;
+      seen.add(k);
+      s.edges.push({ a: Math.min(a, b), b: Math.max(a, b), channel: ch });
     };
-    const clouds = s.nodes.filter(n => n.sector === 'cloud');
-    for (const n of s.nodes) {
-      if (n.sector === 'cloud') {
-        clouds.filter(c => c !== n).sort((x, y) => angDist(n, x) - angDist(n, y)).slice(0, 2)
-          .forEach(c => link(n.id, c.id, pick(s, ['api', 'api', 'code'])));
-        continue;
-      }
-      s.nodes.filter(m => m.sector === n.sector && m !== n)
-        .sort((x, y) => angDist(n, x) - angDist(n, y)).slice(0, 2)
-        .forEach(m => link(n.id, m.id, pick(s, ['email', 'docs', 'docs', 'code'])));
-      const near = clouds.slice().sort((x, y) => angDist(n, x) - angDist(n, y))[0];
-      link(n.id, near.id, pick(s, ['api', 'api', 'code', 'web']));
-      if (rand(s) < 0.6) {
-        const others = s.nodes.filter(m => m.sector !== n.sector && m.sector !== 'cloud');
-        link(n.id, pick(s, others).id, pick(s, ['docs', 'web', 'api', 'email']));
-      }
-    }
+    const bySector = sec => s.nodes.filter(n => n.sector === sec);
+    const clouds = bySector('cloud');
+    clouds.forEach((c, i) => {
+      link(c.id, clouds[(i + 1) % clouds.length].id, pick(s, ['api', 'api', 'code']));
+      if (i % 3 === 0) link(c.id, clouds[(i + 5) % clouds.length].id, 'api');
+    });
+    SECTORS.filter(x => x !== 'cloud').forEach(sec => {
+      const list = bySector(sec);
+      list.forEach((n, i) => {
+        link(n.id, list[(i + 1) % list.length].id, pick(s, ['email', 'docs', 'docs', 'code']));
+        if (rand(s) < 0.5) link(n.id, list[(i + 3) % list.length].id, pick(s, ['email', 'docs']));
+        link(n.id, pick(s, clouds).id, pick(s, ['api', 'api', 'code', 'web']));
+        if (rand(s) < 0.55) {
+          const others = s.nodes.filter(m => m.sector !== sec && m.sector !== 'cloud');
+          link(n.id, pick(s, others).id, pick(s, ['docs', 'web', 'api', 'email']));
+        }
+      });
+    });
+    s.adj = s.nodes.map(() => []);
+    s.edges.forEach((e, i) => { s.adj[e.a].push(i); s.adj[e.b].push(i); });
 
-    // Patient zero: a freight firm's procurement agent reads a poisoned invoice.
-    const zero = s.nodes.find(n => n.sector === 'logistics');
+    // Patient zero: a freight forwarder's procurement agent installs the poisoned plugin update.
+    const zero = bySector('logistics')[0];
     infect(s, zero);
     zero.detected = true;
-    zero.detectedRound = 0;
+    zero.detectedTick = 0;
     s.patientZero = zero.id;
-    // One silent hop before anyone notices.
-    spreadTick(s, { throttle: 1, surge: 1 });
     return s;
   }
 
   function infect(s, n) {
+    if (n.infected) return false;
     n.infected = true;
     n.everInfected = true;
-    if (n.infectedRound == null) n.infectedRound = s.round;
+    n.infectedAt = s.round + ':' + s.tick;
+    return true;
   }
   function detect(s, n, list) {
     if (n.infected && !n.detected) {
       n.detected = true;
-      n.detectedRound = s.round;
+      n.detectedTick = s.round + ':' + s.tick;
       if (list) list.push(n.id);
+      return true;
     }
+    return false;
   }
   function cure(s, n, list) {
-    if (!n.infected) return;
+    if (!n.infected) return false;
     n.infected = false;
     n.detected = false;
-    n.hardened = Math.min(0.7, n.hardened + 0.1);
+    n.hardened = Math.min(0.75, n.hardened + 0.15);
     if (list) list.push(n.id);
+    return true;
   }
+  const infectedNodes = s => s.nodes.filter(n => n.infected);
+  const neighbours = (s, id) => s.adj[id].map(i => (s.edges[i].a === id ? s.edges[i].b : s.edges[i].a));
 
-  function spreadProb(s, edge, target, mods) {
-    const w = s.weights[edge.channel] * CHANNELS.length;
-    const f = 1 - s.filters[edge.channel];
-    return Math.min(0.9, BASE_SPREAD * w * f * (1 - target.hardened) * mods.throttle * mods.surge);
+  function normalize(s) {
+    const sum = CHANNELS.reduce((a, c) => a + s.weights[c], 0);
+    CHANNELS.forEach(c => { s.weights[c] /= sum; });
+    s.dominant = CHANNELS.slice().sort((a, b) => s.weights[b] - s.weights[a])[0];
   }
+  function adapt(s, rate) {
+    const before = s.dominant;
+    const target = {};
+    let sum = 0;
+    CHANNELS.forEach(c => { target[c] = Math.exp(-3.2 * s.filters[c]); sum += target[c]; });
+    CHANNELS.forEach(c => { s.weights[c] = (1 - rate) * s.weights[c] + rate * target[c] / sum; });
+    normalize(s);
+    return before !== s.dominant ? { from: before, to: s.dominant } : null;
+  }
+  function trustMult(s) { return clamp(1 + (50 - s.trust) / 100, 0.8, 1.5); }
+  function addTrust(s, d) { s.trust = clamp(s.trust + d, 0, 100); }
+  function addMeter(s, k, v) {
+    s.meters[k] = round1(s.meters[k] + v);
+    s.roundMeters[k] = round1(s.roundMeters[k] + v);
+  }
+  function revealHidden(s, p, list) {
+    infectedNodes(s).forEach(n => { if (!n.detected && rand(s) < p) detect(s, n, list); });
+  }
+  function note(s, text, kind) { s.log.push({ round: s.round, tick: s.tick, text, kind: kind || '' }); }
 
-  function spreadTick(s, mods) {
+  // ---------- spread + damage ----------
+  const DAMAGE = {
+    // per infected organisation per tick
+    infected: { finance: ['fraud', 8], logistics: ['fraud', 3], public: ['households', 9], cloud: ['fraud', 2], health: ['patients', 13], energy: ['households', 15] },
+    // per offline organisation per tick: the cost of shutting things down
+    offline: { finance: ['households', 7], logistics: ['households', 4], public: ['households', 9], cloud: ['households', 11], health: ['patients', 7], energy: ['households', 15] }
+  };
+  const DETONATE = { finance: ['fraud', 50], logistics: ['fraud', 18], public: ['households', 110], cloud: ['households', 150], health: ['patients', 100], energy: ['households', 190] };
+
+  function spreadStep(s, visibility, mult) {
     const out = [];
     const fresh = new Set();
+    const D = DIFFICULTY[s.difficulty];
     for (const e of s.edges) {
       const A = s.nodes[e.a], B = s.nodes[e.b];
       if (A.offline || B.offline) continue;
@@ -164,370 +204,567 @@
       if (A.infected && !fresh.has(A.id) && !B.infected) { from = A; to = B; }
       else if (B.infected && !fresh.has(B.id) && !A.infected) { from = B; to = A; }
       if (!from || fresh.has(to.id)) continue;
-      if (rand(s) < spreadProb(s, e, to, mods)) {
+      const w = s.weights[e.channel] * CHANNELS.length;
+      const p = Math.min(0.6, 0.05 * D.spread * w * (1 - s.filters[e.channel]) * (1 - to.hardened) * mult * s.flags.spreadMult);
+      if (rand(s) < p) {
         infect(s, to);
         fresh.add(to.id);
-        out.push({ from: from.id, to: to.id, channel: e.channel });
+        out.push({ from: from.id, to: to.id, channel: e.channel, visible: rand(s) < visibility });
       }
     }
     return out;
   }
 
-  function normalizeWeights(s) {
-    const sum = CHANNELS.reduce((a, c) => a + s.weights[c], 0);
-    CHANNELS.forEach(c => { s.weights[c] /= sum; });
-  }
-  function dominantOf(s) {
-    return CHANNELS.slice().sort((a, b) => s.weights[b] - s.weights[a])[0];
-  }
-  // The adversary learns: it shifts weight toward the channels you filter least.
-  function adapt(s, rate) {
-    const target = {};
-    let sum = 0;
-    CHANNELS.forEach(c => { target[c] = Math.exp(-3.2 * s.filters[c]); sum += target[c]; });
-    CHANNELS.forEach(c => { s.weights[c] = (1 - rate) * s.weights[c] + rate * (target[c] / sum); });
-    normalizeWeights(s);
-    const before = s.dominant;
-    s.dominant = dominantOf(s);
-    return before !== s.dominant ? { from: before, to: s.dominant } : null;
+  function damageStep(s) {
+    const D = DIFFICULTY[s.difficulty];
+    const k = ESCALATION[s.round - 1] * D.damage * trustMult(s);
+    const add = { fraud: 0, patients: 0, households: 0 };
+    s.nodes.forEach(n => {
+      if (n.offline) {
+        const [m, v] = DAMAGE.offline[n.sector];
+        let x = v;
+        if (n.sector === 'health' && s.flags.manualUntil >= s.round) x *= 0.3;
+        add[m] += x * (n.size === 3 ? 1.4 : 1);
+      } else if (n.infected) {
+        const [m, v] = DAMAGE.infected[n.sector];
+        add[m] += v * (n.size === 3 ? 1.6 : n.size === 2 ? 1.15 : 0.8) * k;
+      }
+    });
+    if (s.mods.throttle < 1) add.households += 26;
+    Object.keys(add).forEach(m => { add[m] *= s.mods.damageMult; });
+    Object.keys(add).forEach(m => addMeter(s, m, add[m]));
+    return add;
   }
 
-  const infectedNodes = s => s.nodes.filter(n => n.infected);
-  const randomClean = (s, k) => {
-    const pool = s.nodes.filter(n => !n.infected && !n.offline);
-    const res = [];
-    for (let i = 0; i < k && pool.length; i++) res.push(pool.splice(Math.floor(rand(s) * pool.length), 1)[0]);
-    return res;
+  function checkRedlines(s) {
+    for (const k of Object.keys(REDLINES)) {
+      if (s.meters[k] >= REDLINES[k]) { finish(s, 'collapse', k); return k; }
+    }
+    return null;
+  }
+
+  // One real-time tick of the operations phase.
+  function tick(s) {
+    if (s.over) return { transmissions: [], detected: [], damage: { fraud: 0, patients: 0, households: 0 } };
+    s.tick += 1;
+    let transmissions = [];
+    if (s.mods.freeze > 0) s.mods.freeze -= 1;
+    else transmissions = spreadStep(s, s.mods.visibility, s.mods.throttle);
+    const detected = [];
+    transmissions.forEach(t => {
+      if (s.mods.honeypot > 0) { s.mods.honeypot -= 1; t.caught = true; t.visible = true; detect(s, s.nodes[t.to], detected); }
+    });
+    infectedNodes(s).forEach(n => {
+      if (!n.detected && rand(s) < 0.035 + s.mods.detect) detect(s, n, detected);
+    });
+    if (s.flags.briefingRound === s.round && !s.mods.briefingBackfired) {
+      s.mods.detectedSinceBriefing += detected.length;
+      if (s.mods.detectedSinceBriefing >= 3) {
+        s.mods.briefingBackfired = true;
+        addTrust(s, -10);
+        note(s, 'briefing-backfire', 'bad');
+      }
+    }
+    const damage = damageStep(s);
+    const flash = s.flash && !s.flash.done && s.flash.tick === s.tick ? openFlash(s) : null;
+    const red = checkRedlines(s);
+    return { transmissions, detected, damage, flash, redline: red };
+  }
+
+  // ---------- rounds ----------
+  const FLASH_POOL = {
+    1: ['journalist'], 2: ['ambulance', 'mules'], 3: ['rumour', 'substation'],
+    4: ['copycat', 'journalist'], 5: ['substation', 'ambulance', 'rumour'], 6: ['mules', 'copycat']
   };
 
-  // ---------- injects (one per round) ----------
   function startRound(s) {
     if (s.over) throw new Error('game over');
     s.round += 1;
-    s.flags.surge = false;
-    const effects = [];
-    const R = s.round;
-    if (R === 2) {
-      const h = s.nodes.filter(n => n.sector === 'health' && !n.infected);
-      if (h.length) {
-        const n = h[0];
-        infect(s, n); detect(s, n);
-        effects.push({ kind: 'hospital-hit', node: n.id });
-      }
-    } else if (R === 3) {
-      const least = CHANNELS.slice().sort((a, b) => s.filters[a] - s.filters[b] || rand(s) - 0.5)[0];
-      s.weights[least] += 0.25;
-      normalizeWeights(s);
-      const m = adapt(s, 0.35);
-      effects.push({ kind: 'mutation', to: s.dominant, changed: !!m });
-    } else if (R === 4) {
-      const hit = randomClean(s, 2);
-      hit.forEach(n => infect(s, n));
-      effects.push({ kind: 'copycats', nodes: hit.map(n => n.id) });
-    } else if (R === 5) {
-      if (s.flags.sampleRetained && rand(s) < 0.6) {
-        s.flags.sampleLeaked = true;
-        const hit = randomClean(s, 4);
-        hit.forEach(n => infect(s, n));
-        s.weights.web += 0.3;
-        normalizeWeights(s);
-        s.dominant = dominantOf(s);
-        s.trust = clamp(s.trust - 10, 0, 100);
-        effects.push({ kind: 'sample-leak', nodes: hit.map(n => n.id) });
-      } else {
-        s.flags.surge = true;
-        effects.push({ kind: 'surge', retained: s.flags.sampleRetained });
-      }
-    } else if (R === 6) {
-      effects.push({ kind: 'inquiry' });
+    s.tick = 0;
+    s.phase = 'alert';
+    s.roundMeters = { fraud: 0, patients: 0, households: 0 };
+    s.mods = {
+      throttle: 1, freeze: 0, detect: 0, visibility: 0.55, adaptMult: 1,
+      detectedSinceBriefing: 0, briefingBackfired: false, throttled: false, killed: false,
+      honeypot: 0, damageMult: 1, wild: null
+    };
+    if (s.round === 6 && s.flags.partner) s.flags.spreadMult *= 0.65;
+    SEATS.forEach(p => { s.ap[p] = AP; });
+    const alert = { round: s.round, clock: CLOCK[s.round - 1], effects: [] };
+
+    // Overnight: the worm keeps moving while the room sleeps.
+    if (s.round > 1) {
+      let n = 0;
+      for (let i = 0; i < OVERNIGHT; i++) n += spreadStep(s, 0, 1).length;
+      alert.overnight = n;
     }
-    return { round: R, clock: CLOCK[R - 1], effects };
+    if (s.round === 2) {
+      const h = s.nodes.find(x => x.sector === 'health' && x.size === 3 && !x.infected) || s.nodes.find(x => x.sector === 'health' && !x.infected);
+      if (h) { infect(s, h); detect(s, h); alert.effects.push({ kind: 'hospital-hit', node: h.id }); }
+    }
+    if (s.round === 3) {
+      const f = s.nodes.filter(x => x.sector === 'finance' && !x.infected);
+      const hit = f.slice(0, 2);
+      hit.forEach(x => { infect(s, x); detect(s, x); });
+      alert.effects.push({ kind: 'mules', nodes: hit.map(x => x.id) });
+    }
+    if (s.round === 4 && (s.flags.silentFix || s.flags.denied) && !s.flags.disclosedRound && !s.flags.labExposed) {
+      s.flags.labExposed = true;
+      addTrust(s, -15);
+      alert.effects.push({ kind: 'memo-leak' });
+    }
+    if (s.round === 5 && s.flags.sampleRetained) {
+      if (rand(s) < 0.5) {
+        s.flags.sampleLeaked = true;
+        const pool = s.nodes.filter(x => !x.infected && !x.offline);
+        for (let i = 0; i < 4 && pool.length; i++) infect(s, pool.splice(Math.floor(rand(s) * pool.length), 1)[0]);
+        s.weights.web += 0.3; normalize(s);
+        addTrust(s, -10);
+        alert.effects.push({ kind: 'sample-leak' });
+      }
+    }
+    if (s.round === 3 || s.round === 5) {
+      const m = adapt(s, 0.3);
+      if (m) alert.effects.push({ kind: 'mutation', to: s.dominant });
+    }
+    // Schedule this round's flash event.
+    const pool = FLASH_POOL[s.round];
+    s.flash = { id: pick(s, pool), tick: 4 + Math.floor(rand(s) * 7), done: false };
+    s.dilemma = { round: s.round, id: DILEMMAS[s.round].id, owner: DILEMMAS[s.round].owner, choice: null };
+    return alert;
   }
 
-  // ---------- actions ----------
+  // ---------- the big decision each round ----------
+  const DILEMMAS = {
+    1: { id: 'yank', owner: 'lab', auto: 'advisory', timeout: 'stall', options: {
+      yank(s) { s.filters.code = Math.min(0.9, s.filters.code + 0.5); addMeter(s, 'households', 160); addTrust(s, 4); },
+      advisory(s) { s.filters.code = Math.min(0.9, s.filters.code + 0.2); addTrust(s, 1); },
+      silent(s) { s.filters.code = Math.min(0.9, s.filters.code + 0.3); s.flags.silentFix = true; s.scores.lab += 2; },
+      stall(s) { addTrust(s, -3); }
+    } },
+    2: { id: 'insulin', owner: 'hospital', auto: 'signoff', timeout: 'stall', options: {
+      manual(s) { s.flags.manualUntil = 6; s.nodes.filter(n => n.sector === 'health').forEach(n => { n.hardened = Math.min(0.75, n.hardened + 0.35); }); addMeter(s, 'patients', 180); },
+      signoff(s) { s.nodes.filter(n => n.sector === 'health').forEach(n => { n.hardened = Math.min(0.75, n.hardened + 0.2); }); addMeter(s, 'patients', 60); },
+      monitor(s) { s.scores.hospital += 1; },
+      stall(s) { addMeter(s, 'patients', 50); }
+    } },
+    3: { id: 'freeze', owner: 'regulator', auto: 'confirm', timeout: 'stall', options: {
+      freeze(s) { s.flags.nationalFreeze = true; s.nodes.filter(n => n.sector === 'finance').forEach(n => { n.offline = Math.max(n.offline, 2); }); addTrust(s, -3); },
+      confirm(s) { s.nodes.filter(n => n.sector === 'finance').forEach(n => { n.hardened = Math.min(0.75, n.hardened + 0.35); }); addMeter(s, 'households', 90); },
+      banks(s) { addTrust(s, -5); s.scores.regulator += 1; },
+      stall(s) { addTrust(s, -5); }
+    } },
+    4: { id: 'ransom', owner: 'lab', auto: 'refuse', timeout: 'stall', options: {
+      pay(s, r) {
+        s.flags.paid = true; addMeter(s, 'fraud', 25); addTrust(s, -6);
+        if (rand(s) < 0.55) {
+          const inf = infectedNodes(s);
+          inf.forEach(n => { if (rand(s) < 0.5) cure(s, n); });
+          r.result = 'worked';
+        } else r.result = 'fake';
+      },
+      refuse(s) { if (!s.flags.disclosedRound) s.flags.disclosedRound = s.round; addTrust(s, 6); },
+      stall(s, r) { s.flags.traced = rand(s) < 0.65; r.result = s.flags.traced ? 'traced' : 'lost'; if (s.flags.traced) s.flags.knowsRoute = true; }
+    } },
+    5: { id: 'c2', owner: 'cyber', auto: 'partner', timeout: 'watch', options: {
+      hackback(s, r) {
+        s.flags.hackback = true; s.flags.spreadMult *= 0.45;
+        if (rand(s) < (s.flags.traced ? 0.15 : 0.4)) { addTrust(s, -10); r.result = 'blowback'; } else r.result = 'clean';
+      },
+      partner(s) { s.flags.partner = true; addTrust(s, 2); },
+      watch(s) { s.scores.cyber += 2; }
+    } },
+    6: { id: 'midnight', owner: 'cloud', auto: 'targeted', timeout: 'trust', options: {
+      blackout(s) {
+        s.flags.blackout = true; s.flags.midnight = 'blackout';
+        infectedNodes(s).forEach(n => cure(s, n));
+        s.mods.freeze = TICKS;
+        addMeter(s, 'households', 950);
+      },
+      targeted(s) { s.flags.midnight = 'targeted'; },
+      trust(s) { s.flags.midnight = 'none'; s.scores.cloud += 2; }
+    } }
+  };
+
+  function resolveDilemma(s, choice) {
+    const d = DILEMMAS[s.round];
+    const timedOut = !choice || !d.options[choice];
+    const key = timedOut ? d.timeout : choice;
+    const r = { round: s.round, id: d.id, owner: d.owner, choice: key, timedOut, result: null };
+    d.options[key](s, r);
+    s.dilemma.choice = key;
+    s.dilemma.result = r.result;
+    s.phase = 'ops';
+    s.history.push({ type: 'dilemma', round: s.round, id: d.id, choice: key, timedOut, result: r.result });
+    checkRedlines(s);
+    return r;
+  }
+  function autoDilemma(s) { return DILEMMAS[s.round].auto; }
+
+  // ---------- flash events (20-second calls during operations) ----------
+  const FLASHES = {
+    journalist: { owner: 'lab', timeout: 'nocomment', options: {
+      confirm(s) { if (!s.flags.disclosedRound) s.flags.disclosedRound = s.round; addTrust(s, 4); },
+      nocomment(s) { addTrust(s, -3); },
+      deny(s) { if (!s.flags.disclosedRound) { s.flags.denied = true; addTrust(s, 3); } else addTrust(s, -8); }
+    } },
+    ambulance: { owner: 'hospital', target: 'health', timeout: 'keep', options: {
+      divert(s, n) { n.offline = Math.max(n.offline, 1); addMeter(s, 'patients', 25); },
+      keep(s, n) { if (n.infected) addMeter(s, 'patients', 110); }
+    } },
+    substation: { owner: 'cyber', target: 'energy', timeout: 'monitor', options: {
+      island(s, n) { n.offline = Math.max(n.offline, 1); if (n.infected) detect(s, n); addMeter(s, 'households', 60); },
+      monitor(s, n) { if (n.infected) addMeter(s, 'households', 240); }
+    } },
+    rumour: { owner: 'regulator', timeout: 'ignore', options: {
+      presser(s) { addTrust(s, 6); },
+      ignore(s) { addTrust(s, -8); }
+    } },
+    mules: { owner: null, run(s, f) {
+      const fin = s.nodes.filter(n => n.sector === 'finance' && !n.offline);
+      const n = fin.find(x => x.infected && !x.detected) || pick(s, fin);
+      if (n) { infect(s, n); detect(s, n); addMeter(s, 'fraud', 45); f.node = n.id; }
+    } },
+    copycat: { owner: null, run(s, f) {
+      const pool = s.nodes.filter(n => !n.infected && !n.offline);
+      f.nodes = [];
+      for (let i = 0; i < 2 && pool.length; i++) { const n = pool.splice(Math.floor(rand(s) * pool.length), 1)[0]; infect(s, n); f.nodes.push(n.id); }
+      s.weights[pick(s, CHANNELS)] += 0.15; normalize(s);
+    } }
+  };
+
+  function openFlash(s) {
+    const f = s.flash;
+    const def = FLASHES[f.id];
+    if (def.target) {
+      const pool = s.nodes.filter(n => n.sector === def.target && !n.offline);
+      const sus = pool.filter(n => n.infected);
+      f.node = (sus.length && rand(s) < 0.6 ? pick(s, sus) : pick(s, pool) || s.nodes.find(n => n.sector === def.target)).id;
+    }
+    f.owner = def.owner;
+    if (!def.owner) { def.run(s, f); f.done = true; }
+    return f;
+  }
+  function resolveFlash(s, choice) {
+    const f = s.flash;
+    if (!f || f.done) return null;
+    const def = FLASHES[f.id];
+    const timedOut = !choice || !def.options[choice];
+    const key = timedOut ? def.timeout : choice;
+    def.options[key](s, f.node != null ? s.nodes[f.node] : null);
+    f.done = true; f.choice = key; f.timedOut = timedOut;
+    s.history.push({ type: 'flash', round: s.round, id: f.id, choice: key, timedOut });
+    checkRedlines(s);
+    return f;
+  }
+
+  // ---------- actions during operations ----------
+  const inDomain = (seat, n) => DOMAIN[seat].includes(n.sector);
+  const needDetected = n => (n.infected && n.detected ? null : 'No confirmed infection here');
   const ACTIONS = {
     lab: {
-      patch(s, p, m) {
-        const ch = CHANNELS.includes(p) ? p : s.dominant;
-        let amt = 0.42;
+      investigate: { ap: 1, target: 'node', can: (s, n) => inDomain('lab', n) ? null : 'Relay telemetry only covers logistics and cloud', run: investigate },
+      revoke: { ap: 1, target: 'node', can: (s, n) => needDetected(n), run(s, n, r) { cure(s, n, r.cured); } },
+      patch: { ap: 2, target: 'channel', run(s, ch) {
+        let amt = 0.35;
         if (s.flags.coordinatedUntil >= s.round) amt += 0.2;
         if (s.flags.publishedRound) amt += 0.1;
         s.filters[ch] = Math.min(0.9, s.filters[ch] + amt);
-        m.note('lab', 'patch', ch);
-      },
-      disclose(s, p, m) {
+      } },
+      disclose: { ap: 0, once: true, run(s, x, r) {
         if (!s.flags.disclosedRound) s.flags.disclosedRound = s.round;
-        s.trust += 12;
-        m.detectGlobal += 0.25;
-      },
-      killswitch(s, p, m) {
-        s.flags.killUsed = true;
-        m.noSpread = true;
-        m.extraHarm += 9;
-        s.trust -= 4;
-      },
-      hotfix(s, p, m) {
-        const amt = s.flags.coordinatedUntil >= s.round ? 0.35 : 0.25;
-        s.filters[s.dominant] = Math.min(0.9, s.filters[s.dominant] + amt);
-        m.points.lab += 1;
-      }
+        addTrust(s, 10);
+        revealHidden(s, 0.25, r.detected);
+      } },
+      killswitch: { ap: 3, once: true, run(s) {
+        s.flags.killUsed = true; s.mods.killed = true;
+        s.mods.freeze = TICKS - s.tick;
+        addMeter(s, 'households', 420);
+        addTrust(s, -4);
+      } }
     },
     hospital: {
-      isolate(s) {
-        s.nodes.filter(n => n.sector === 'health').forEach(n => { n.offline = Math.max(n.offline, 2); });
-      },
-      restore(s, p, m) {
-        s.nodes.filter(n => n.sector === 'health').forEach(n => {
-          if (n.infected && n.detected) cure(s, n, m.cured);
-          n.hardened = Math.min(0.7, n.hardened + 0.2);
-        });
-      },
-      manual(s) {
-        s.flags.manualUntil = s.round + 1;
-        s.nodes.filter(n => n.sector === 'health').forEach(n => { n.hardened = Math.min(0.7, n.hardened + 0.15); });
-      },
-      share(s, p, m) {
-        s.nodes.filter(n => n.sector === 'health').forEach(n => detect(s, n, m.detected));
-        SECTORS.forEach(sec => { m.detectBoost[sec] = (m.detectBoost[sec] || 0) + 0.1; });
-      }
+      investigate: { ap: 1, target: 'node', can: (s, n) => inDomain('hospital', n) ? null : 'You can only inspect health organisations', run: investigate },
+      isolate: { ap: 1, target: 'node', can: (s, n) => inDomain('hospital', n) ? (n.offline ? 'Already offline' : null) : 'Health organisations only', run(s, n) { n.offline = Math.max(n.offline, 2); } },
+      restore: { ap: 1, target: 'node', can: (s, n) => inDomain('hospital', n) ? needDetected(n) : 'Health organisations only', run(s, n, r) { cure(s, n, r.cured); n.hardened = Math.min(0.75, n.hardened + 0.2); } },
+      telemetry: { ap: 1, run(s, x, r) {
+        s.nodes.filter(n => n.sector === 'health').forEach(n => { detect(s, n, r.detected); n.verifiedRound = s.round; });
+        s.mods.visibility = Math.min(0.95, s.mods.visibility + 0.15);
+      } }
     },
     cyber: {
-      shutdown(s, p) {
-        const sec = SECTORS.includes(p) ? p : 'energy';
-        s.nodes.filter(n => n.sector === sec).forEach(n => { n.offline = Math.max(n.offline, 2); });
-        s.trust -= 3;
-      },
-      attribute(s) {
-        s.flags.attributed = true;
-        s.trust += 5;
-      },
-      retain(s) {
-        s.flags.sampleRetained = true;
-      },
-      sensors(s, p, m) {
-        infectedNodes(s).forEach(n => { if (!n.detected && rand(s) < 0.55) detect(s, n, m.detected); });
-      }
+      sweep: { ap: 1, target: 'node', run(s, n, r) { investigate(s, n, r); neighbours(s, n.id).forEach(m => investigate(s, s.nodes[m], r)); } },
+      shutdown: { ap: 1, target: 'node', can: (s, n) => inDomain('cyber', n) ? (n.offline ? 'Already offline' : null) : 'Energy and public services only', run(s, n) { n.offline = Math.max(n.offline, 2); } },
+      sensors: { ap: 2, run(s) { s.mods.visibility = Math.min(0.95, s.mods.visibility + 0.3); s.mods.detect += 0.04; } },
+      attribute: { ap: 0, once: true, run(s) { s.flags.attributed = true; addTrust(s, 5); } },
+      retain: { ap: 0, once: true, secret: true, run(s) { s.flags.sampleRetained = true; } }
     },
     cloud: {
-      throttle(s, p, m) {
-        m.throttle *= 0.5;
-        m.extraHarm += 3;
-        m.throttled = true;
-      },
-      quarantine(s, p, m) {
-        infectedNodes(s).filter(n => n.detected).slice(0, 6).forEach(n => cure(s, n, m.cured));
-        m.extraHarm += 1;
-      },
-      egress(s) {
-        s.filters.api = Math.min(0.9, s.filters.api + 0.5);
-      },
-      sla(s, p, m) {
-        m.points.cloud += 1;
-      }
+      investigate: { ap: 1, target: 'node', can: (s, n) => inDomain('cloud', n) ? null : 'Stratus can only inspect its own regions', run: investigate },
+      quarantine: { ap: 1, target: 'node', can: (s, n) => needDetected(n), run(s, n, r) { cure(s, n, r.cured); n.offline = Math.max(n.offline, 1); } },
+      filter: { ap: 2, run(s) { s.filters.api = Math.min(0.9, s.filters.api + 0.45); } },
+      throttle: { ap: 2, run(s) { s.mods.throttle = 0.4; s.mods.throttled = true; } }
     },
     regulator: {
-      halt(s) {
-        s.flags.halted = true;
-        s.nodes.filter(n => n.sector === 'finance').forEach(n => { n.offline = Math.max(n.offline, 2); });
-        s.trust -= 2;
-      },
-      breakers(s) {
-        s.nodes.filter(n => n.sector === 'finance').forEach(n => { n.hardened = Math.min(0.7, n.hardened + 0.3); });
-        s.filters.api = Math.min(0.9, s.filters.api + 0.1);
-      },
-      reassure(s) {
-        s.trust += 8;
-        s.flags.reassureRound = s.round;
-      },
-      mandate(s, p, m) {
+      investigate: { ap: 1, target: 'node', can: (s, n) => inDomain('regulator', n) ? null : 'You supervise finance only', run: investigate },
+      freezeBank: { ap: 1, target: 'node', can: (s, n) => inDomain('regulator', n) ? (n.offline ? 'Already frozen' : null) : 'Finance organisations only', run(s, n) { n.offline = Math.max(n.offline, 2); } },
+      breakers: { ap: 2, run(s) { s.nodes.filter(n => n.sector === 'finance').forEach(n => { n.hardened = Math.min(0.75, n.hardened + 0.3); }); s.filters.api = Math.min(0.9, s.filters.api + 0.1); } },
+      briefing: { ap: 1, run(s) { addTrust(s, 7); s.flags.briefingRound = s.round; s.mods.detectedSinceBriefing = 0; } },
+      mandate: { ap: 0, once: true, run(s, x, r) {
         if (!s.flags.disclosedRound) { s.flags.disclosedRound = s.round; s.flags.forcedDisclosure = true; }
-        m.detectGlobal += 0.3;
-        s.trust += 6;
-      }
+        revealHidden(s, 0.3, r.detected);
+        addTrust(s, 5);
+      } }
     },
     researcher: {
-      publish(s, p, m) {
+      investigate: { ap: 1, target: 'node', run: investigate },
+      reverse: { ap: 2, run(s) { s.flags.knowsRoute = true; } },
+      detector: { ap: 2, run(s, x, r) { revealHidden(s, 0.35, r.detected); } },
+      brief: { ap: 1, run(s) { s.flags.coordinatedUntil = s.round + 1; } },
+      publish: { ap: 0, once: true, run(s, x, r) {
         if (!s.flags.publishedRound) s.flags.publishedRound = s.round;
-        s.flags.vectorKnown = true;
-        m.detectGlobal += 0.15;
-        m.adaptMult *= 2; // publishing tips off the attacker
-        s.trust += 4;
-      },
-      coordinate(s) {
-        s.flags.coordinatedUntil = s.round + 1;
-      },
-      tool(s, p, m) {
-        infectedNodes(s).forEach(n => { if (!n.detected && rand(s) < 0.4) detect(s, n, m.detected); });
-        m.detectGlobal += 0.05;
-      },
-      honeypot(s, p, m) {
-        s.filters[s.dominant] = Math.min(0.9, s.filters[s.dominant] + 0.15);
-        m.points.researcher += 1;
-      }
+        s.flags.vectorKnown = true; s.flags.knowsRoute = true;
+        s.mods.adaptMult = 2;
+        revealHidden(s, 0.2, r.detected);
+        addTrust(s, 4);
+        if (!s.flags.disclosedRound && !s.flags.labExposed) { s.flags.labExposed = true; addTrust(s, -14); r.events.push('lab-exposed'); }
+      } }
     }
   };
-  const ONCE = { 'lab.disclose': 1, 'lab.killswitch': 1, 'cyber.retain': 1, 'regulator.mandate': 1, 'researcher.publish': 1 };
 
-  function isAvailable(s, persona, action) {
-    const key = persona + '.' + action;
-    return !!(ACTIONS[persona] && ACTIONS[persona][action]) && !(ONCE[key] && s.used[key]);
+  function investigate(s, n, r) {
+    n.verifiedRound = s.round;
+    if (n.infected) detect(s, n, r.detected);
+    r.verified.push(n.id);
   }
 
-  // ---------- resolve ----------
-  function resolveRound(s, orders) {
-    if (s.over) throw new Error('game over');
-    orders = orders || {};
-    const report = {
-      round: s.round, clock: CLOCK[s.round - 1], orders: {}, transmissions: [], detected: [], cured: [],
-      mutation: null, harmBefore: s.harm, trustBefore: s.trust, events: [],
-      points: { lab: 0, hospital: 0, cyber: 0, cloud: 0, regulator: 0, researcher: 0 }
-    };
-    const mods = {
-      throttle: 1, surge: s.flags.surge ? 1.3 : 1, noSpread: false, adaptMult: 1, extraHarm: 0,
-      detectGlobal: 0, detectBoost: {}, throttled: false, points: report.points,
-      detected: report.detected, cured: report.cured,
-      note() {}
-    };
-
-    for (const persona of RESOLVE_ORDER) {
-      const o = orders[persona];
-      if (!o || !o.action || o.action === 'pass') { report.orders[persona] = { action: 'pass' }; continue; }
-      if (!isAvailable(s, persona, o.action)) { report.orders[persona] = { action: 'pass', refused: o.action }; continue; }
-      ACTIONS[persona][o.action](s, o.param, mods);
-      const key = persona + '.' + o.action;
-      if (ONCE[key]) s.used[key] = s.round;
-      report.orders[persona] = { action: o.action, param: o.param || null };
+  function canDo(s, seat, action, target) {
+    const a = ACTIONS[seat] && ACTIONS[seat][action];
+    if (!a) return 'Unknown action';
+    if (s.over) return 'Game over';
+    if (s.phase !== 'ops') return 'Not during operations';
+    if (a.once && s.used[seat + '.' + action]) return 'Already used';
+    if (s.ap[seat] < a.ap) return 'Not enough action points';
+    if (action === 'killswitch' && s.mods.killed) return 'Already frozen';
+    if (a.target === 'node') {
+      const n = s.nodes[target];
+      if (!n) return 'Pick an organisation on the board';
+      if (a.can) return a.can(s, n);
     }
-    // Publishing before the lab has come clean exposes it.
-    if (s.flags.publishedRound === s.round && !s.flags.disclosedRound && !s.flags.labExposed) {
-      s.flags.labExposed = true;
-      s.trust -= 14;
-      report.events.push({ kind: 'lab-exposed' });
+    if (a.target === 'channel' && !CHANNELS.includes(target)) return 'Pick a channel';
+    return null;
+  }
+
+  function doAction(s, seat, action, target) {
+    const why = canDo(s, seat, action, target);
+    if (why) return { ok: false, reason: why };
+    const a = ACTIONS[seat][action];
+    const r = { ok: true, seat, action, target, detected: [], cured: [], verified: [], events: [] };
+    s.ap[seat] -= a.ap;
+    if (a.once) s.used[seat + '.' + action] = s.round;
+    a.run(s, a.target === 'node' ? s.nodes[target] : target, r);
+    s.history.push({ type: 'action', round: s.round, tick: s.tick, seat, action, target: target == null ? null : target, secret: !!a.secret });
+    checkRedlines(s);
+    return r;
+  }
+
+  // ---------- end of round ----------
+  function endRound(s) {
+    if (s.over) return null;
+    const report = { round: s.round, clock: CLOCK[s.round - 1], meters: Object.assign({}, s.roundMeters), events: [], detonated: [] };
+    // Midnight payload, final round only.
+    if (s.round === 6) {
+      const mode = s.flags.midnight || 'none';
+      infectedNodes(s).forEach(n => {
+        if (mode === 'targeted' && n.detected) { cure(s, n); return; }
+        if (mode === 'blackout') return;
+        const [m, v] = DETONATE[n.sector];
+        addMeter(s, m, v * (n.size === 3 ? 1.5 : 1));
+        report.detonated.push(n.id);
+      });
     }
-    s.trust = clamp(s.trust, 0, 100);
-
-    // Spread
-    if (!mods.noSpread) {
-      for (let t = 0; t < TICKS; t++) {
-        spreadTick(s, mods).forEach(x => report.transmissions.push(Object.assign({ tick: t }, x)));
-      }
-    }
-    // Passive detection
-    infectedNodes(s).forEach(n => {
-      const p = 0.16 + mods.detectGlobal + (mods.detectBoost[n.sector] || 0);
-      if (!n.detected && rand(s) < p) detect(s, n, report.detected);
-    });
-    // Reassurance contradicted by events
-    if (s.flags.reassureRound === s.round && report.detected.length >= 4) {
-      s.trust -= 12;
-      report.events.push({ kind: 'reassure-backfire' });
-    }
-    s.trust = clamp(s.trust, 0, 100);
-
-    // Harm: infections AND the cost of shutting things down.
-    const infected = infectedNodes(s).length;
-    let offlineHarm = 0;
-    s.nodes.forEach(n => {
-      if (!n.offline) return;
-      let w = OFFLINE_WEIGHT[n.sector];
-      if (n.sector === 'health' && s.flags.manualUntil >= s.round) w *= 0.5;
-      offlineHarm += w;
-    });
-    const trustMult = clamp(1 + (50 - s.trust) / 100, 0.8, 1.5);
-    const dHarm = (infected * 0.5 + offlineHarm * 0.5 + mods.extraHarm) * trustMult;
-    s.harm = Math.round((s.harm + dHarm) * 10) / 10;
-    report.harmParts = {
-      infection: Math.round(infected * 0.5 * trustMult * 10) / 10,
-      shutdowns: Math.round(offlineHarm * 0.5 * trustMult * 10) / 10,
-      actions: Math.round(mods.extraHarm * trustMult * 10) / 10,
-      trustMult: Math.round(trustMult * 100) / 100
-    };
-
-    // Adaptation
-    report.mutation = adapt(s, 0.35 * mods.adaptMult);
-
-    // Scoring for this round
-    scoreRound(s, report, mods);
-
-    // Offline timers
-    const offlineNow = s.nodes.filter(n => n.offline).map(n => n.id);
-    report.offline = offlineNow;
+    report.mutation = adapt(s, 0.3 * s.mods.adaptMult);
+    scoreRound(s, report);
+    report.points = Object.assign({}, report.points);
     s.nodes.forEach(n => { if (n.offline) n.offline -= 1; });
-
-    report.harm = s.harm;
-    report.trust = s.trust;
-    report.infected = infected;
+    report.infected = infectedNodes(s).length;
     report.known = infectedNodes(s).filter(n => n.detected).length;
-    report.weights = Object.assign({}, s.weights);
-    report.filters = Object.assign({}, s.filters);
-    s.history.push(report);
-
-    if (s.harm >= COLLAPSE) finish(s, 'collapse');
-    else if (s.round >= s.maxRounds) finish(s, 'survived');
+    report.trust = s.trust;
+    report.totals = Object.assign({}, s.meters);
+    s.history.push(Object.assign({ type: 'round' }, report));
+    s.phase = 'sitrep';
+    if (!checkRedlines(s) && s.round >= CLOCK.length) finish(s, 'survived');
     return report;
   }
 
-  function sectorCount(s, sec, fn) {
-    return s.nodes.filter(n => n.sector === sec && fn(n)).length;
-  }
-
-  function scoreRound(s, report, mods) {
-    const P = report.points;
-    const o = report.orders;
-    // Halcyon Labs: keep Relay running and trusted
-    if (o.lab.action !== 'killswitch' && s.trust >= 40) P.lab += 2;
-    // Saint Brigid: keep care going
-    const manual = s.flags.manualUntil >= s.round;
-    const healthDown = sectorCount(s, 'health', n => n.infected || (n.offline && !manual));
-    if (healthDown <= 2) P.hospital += 2;
-    // Cyber agency: protect energy + public services
-    const crit = sectorCount(s, 'energy', n => n.infected) + sectorCount(s, 'public', n => n.infected);
-    if (crit <= 3) P.cyber += 2;
-    // Stratus Compute: keep the cloud up
-    if (!mods.throttled && sectorCount(s, 'cloud', n => n.offline) === 0) P.cloud += 2;
-    // Settlement authority: market confidence
-    if (s.trust >= 65) P.regulator += 2;
-    else if (s.trust >= 50) P.regulator += 1;
-    // Researcher: the public picture matches reality
+  function scoreRound(s, report) {
+    const P = { lab: 0, hospital: 0, cyber: 0, cloud: 0, regulator: 0, researcher: 0 };
+    const m = s.roundMeters;
+    if (!s.mods.killed && s.trust >= 40) P.lab += 2;
+    if (m.patients < 220) P.hospital += 2;
+    if (m.households < 320) P.cyber += 2;
+    if (!s.mods.throttled && !s.flags.blackout && !s.nodes.some(n => n.sector === 'cloud' && n.offline)) P.cloud += 2;
+    if (m.fraud < 140) P.regulator += 2;
     const inf = infectedNodes(s);
-    const seen = inf.length === 0 ? 1 : inf.filter(n => n.detected).length / inf.length;
-    if (seen >= 0.7) P.researcher += 2;
-    else if (seen >= 0.5) P.researcher += 1;
-    PERSONAS.forEach(p => { s.scores[p] += P[p]; });
+    const seen = inf.length ? inf.filter(n => n.detected).length / inf.length : 1;
+    if (seen >= 0.6) P.researcher += 2;
+    SEATS.forEach(p => { s.scores[p] += P[p]; });
+    report.points = P;
   }
 
-  // Secret objectives, revealed at the end.
   function secrets(s) {
     const f = s.flags;
     return {
       lab: { met: !f.labExposed && !(f.forcedDisclosure && f.disclosedRound < 4) && (!f.disclosedRound || f.disclosedRound >= 4), points: 4 },
       hospital: { met: f.attributed, points: 3 },
       cyber: { met: f.sampleRetained && !f.sampleLeaked, points: 4 },
-      cloud: { met: !f.killUsed, points: 3 },
-      regulator: { met: !f.halted, points: 3 },
+      cloud: { met: !f.killUsed && !f.blackout, points: 3 },
+      regulator: { met: !f.nationalFreeze, points: 3 },
       researcher: { met: !f.publishedRound || f.publishedRound >= 4, points: 3 }
     };
   }
 
-  function finish(s, kind) {
+  function finish(s, kind, redline) {
+    if (s.over) return;
     s.over = true;
+    s.phase = 'over';
     const sec = secrets(s);
     const final = {};
-    PERSONAS.forEach(p => { final[p] = s.scores[p] + (sec[p].met ? sec[p].points : 0); });
+    SEATS.forEach(p => { final[p] = s.scores[p] + (sec[p].met ? sec[p].points : 0); });
     const actual = infectedNodes(s).length;
-    const ever = s.nodes.filter(n => n.everInfected).length;
-    const hidden = infectedNodes(s).filter(n => !n.detected).length;
-    let grade;
-    if (kind === 'collapse') grade = 'Collapse';
-    else if (actual <= 4) grade = 'Contained';
-    else if (actual <= 14) grade = 'Scarred';
-    else grade = 'Endemic';
+    let grade = 'Collapse';
+    if (kind !== 'collapse') {
+      const worst = Math.max.apply(null, Object.keys(REDLINES).map(k => s.meters[k] / REDLINES[k]));
+      if (actual <= 3 && worst < 0.6) grade = 'Contained';
+      else if (actual <= 10 && worst < 0.85) grade = 'Scarred';
+      else grade = 'Pyrrhic';
+    }
     let winners = [];
     if (kind !== 'collapse') {
-      const best = Math.max.apply(null, PERSONAS.map(p => final[p]));
-      winners = PERSONAS.filter(p => final[p] === best);
+      const best = Math.max.apply(null, SEATS.map(p => final[p]));
+      winners = SEATS.filter(p => final[p] === best);
     }
-    s.outcome = { kind, grade, final, secrets: sec, winners, actualInfected: actual, everInfected: ever, hiddenInfected: hidden, harm: s.harm, trust: s.trust };
+    s.outcome = {
+      kind, redline: redline || null, grade, final, secrets: sec, winners, round: s.round,
+      actualInfected: actual, everInfected: s.nodes.filter(n => n.everInfected).length,
+      hiddenInfected: infectedNodes(s).filter(n => !n.detected).length,
+      meters: Object.assign({}, s.meters), trust: s.trust
+    };
+  }
+
+  // ---------- wildcards: the table drafts one of three each period ----------
+  const WILDCARDS = {
+    overclock:  { rarity: 'common', run(s) { SEATS.forEach(p => { s.ap[p] += 1; }); } },
+    hotfix:     { rarity: 'common', run(s, r) { r.channel = s.dominant; s.filters[s.dominant] = Math.min(0.9, s.filters[s.dominant] + 0.3); } },
+    campaign:   { rarity: 'common', run(s) { addTrust(s, 8); } },
+    volunteers: { rarity: 'common', run(s, r) {
+      const known = new Set(); infectedNodes(s).filter(n => n.detected).forEach(n => neighbours(s, n.id).forEach(m => known.add(m)));
+      const pool = s.nodes.filter(n => !n.offline && n.verifiedRound !== s.round && !(n.infected && n.detected));
+      pool.map(n => [n, (known.has(n.id) ? 1 : 0) + rand(s) * 0.9]).sort((a, b) => b[1] - a[1]).slice(0, 5).forEach(([n]) => investigate(s, n, r));
+    } },
+    honeypot:   { rarity: 'rare', run(s) { s.mods.visibility = 1; s.mods.honeypot = 3; } },
+    floodlight: { rarity: 'rare', run(s, r) {
+      const ids = new Set(); infectedNodes(s).filter(n => n.detected).forEach(n => neighbours(s, n.id).forEach(m => ids.add(m)));
+      ids.forEach(id => { const n = s.nodes[id]; if (n.infected && !n.detected) detect(s, n, r.detected); });
+    } },
+    insurance:  { rarity: 'rare', run(s) { s.mods.damageMult = 0.65; } },
+    clawback:   { rarity: 'rare', run(s, r) { const x = Math.min(150, s.meters.fraud); s.meters.fraud -= x; r.amount = x; } },
+    coldsnap:   { rarity: 'legendary', run(s) { s.mods.freeze = Math.max(s.mods.freeze, 6); } },
+    gamble:     { rarity: 'gamble', run(s, r) {
+      r.coin = rand(s) < 0.5 ? 'heads' : 'tails';
+      if (r.coin === 'heads') revealHidden(s, 0.6, r.detected);
+      else {
+        const pool = s.nodes.filter(n => !n.infected && !n.offline);
+        for (let i = 0; i < 2 && pool.length; i++) infect(s, pool.splice(Math.floor(rand(s) * pool.length), 1)[0]);
+        adapt(s, 0.3);
+      }
+    } },
+    devil:      { rarity: 'cursed', run(s) { SEATS.forEach(p => { s.ap[p] += 2; }); addTrust(s, -10); } },
+    darkweb:    { rarity: 'cursed', run(s, r) { revealHidden(s, 1, r.detected); addMeter(s, 'fraud', 120); addTrust(s, -4); } }
+  };
+  const RARITY_WEIGHT = { common: 5, rare: 3, legendary: 1, gamble: 2, cursed: 2 };
+
+  function drawWildcards(s) {
+    const pool = Object.keys(WILDCARDS);
+    const hand = [];
+    while (hand.length < 3) {
+      const left = pool.filter(k => !hand.includes(k));
+      const total = left.reduce((a, k) => a + RARITY_WEIGHT[WILDCARDS[k].rarity], 0);
+      let x = rand(s) * total;
+      for (const k of left) { x -= RARITY_WEIGHT[WILDCARDS[k].rarity]; if (x <= 0) { hand.push(k); break; } }
+    }
+    s.wildHand = hand;
+    return hand.slice();
+  }
+  function playWildcard(s, id) {
+    const hand = s.wildHand || [];
+    const timedOut = !id || !hand.includes(id);
+    const key = timedOut ? hand[Math.floor(rand(s) * hand.length)] : id;
+    const r = { id: key, timedOut, detected: [], verified: [], cured: [], coin: null };
+    WILDCARDS[key].run(s, r);
+    s.mods.wild = key;
+    s.wildHand = null;
+    s.history.push({ type: 'wildcard', round: s.round, id: key, timedOut, coin: r.coin });
+    checkRedlines(s);
+    return r;
+  }
+  function autoWildcard(s) {
+    const pref = ['coldsnap', 'floodlight', 'insurance', 'honeypot', 'overclock', 'volunteers', 'hotfix', 'clawback', 'campaign', 'gamble', 'devil', 'darkweb'];
+    return pref.find(k => (s.wildHand || []).includes(k));
+  }
+
+  // Small bonuses the interface awards (combos, backing the winning call).
+  function award(s, seat, points, trust, reason) {
+    if (seat && points) s.scores[seat] += points;
+    if (trust) addTrust(s, trust);
+    s.history.push({ type: 'award', round: s.round, seat: seat || null, points: points || 0, trust: trust || 0, reason });
+  }
+
+  // Real-world field orders: the interface reports success or failure, the engine applies it.
+  function adjust(s, d, reason) {
+    ['fraud', 'patients', 'households'].forEach(k => { if (d[k]) { s.meters[k] = Math.max(0, s.meters[k] + d[k]); if (d[k] > 0) s.roundMeters[k] += d[k]; } });
+    if (d.trust) addTrust(s, d.trust);
+    if (d.ap) SEATS.forEach(p => { s.ap[p] += d.ap; });
+    s.history.push({ type: 'field', round: s.round, reason: reason || '', delta: d });
+    checkRedlines(s);
+  }
+
+  // ---------- simple automatic play for empty seats (and tests) ----------
+  function autoPlay(s, seat) {
+    const done = [];
+    const tryDo = (a, t) => { const r = doAction(s, seat, a, t); if (r.ok) done.push(r); return r.ok; };
+    const known = s.nodes.filter(n => n.infected && n.detected && !n.offline);
+    const mine = n => DOMAIN[seat].includes(n.sector);
+    const unverified = sec => s.nodes.filter(n => sec.includes(n.sector) && n.verifiedRound !== s.round && !(n.infected && n.detected))
+      .sort((a, b) => b.size - a.size || a.id - b.id);
+    let guard = 0;
+    while (s.ap[seat] > 0 && guard++ < 6 && !s.over) {
+      let ok = false;
+      if (seat === 'lab') {
+        const t = known[0];
+        ok = (t && tryDo('revoke', t.id)) || tryDo('patch', s.flags.knowsRoute ? s.dominant : 'code') || (unverified(DOMAIN.lab)[0] && tryDo('investigate', unverified(DOMAIN.lab)[0].id));
+      } else if (seat === 'hospital') {
+        const t = known.find(mine);
+        ok = (t && tryDo('restore', t.id)) || (unverified(['health'])[0] && tryDo('investigate', unverified(['health'])[0].id));
+      } else if (seat === 'cyber') {
+        const near = known.length ? neighbours(s, known[0].id).find(id => s.nodes[id].verifiedRound !== s.round) : null;
+        ok = (near != null && tryDo('sweep', near)) || (unverified(['energy', 'public'])[0] && tryDo('sweep', unverified(['energy', 'public'])[0].id));
+      } else if (seat === 'cloud') {
+        const t = s.nodes.find(n => n.infected && n.detected && !n.offline);
+        ok = (t && tryDo('quarantine', t.id)) || (s.round === 2 && tryDo('filter')) || (unverified(['cloud'])[0] && tryDo('investigate', unverified(['cloud'])[0].id));
+      } else if (seat === 'regulator') {
+        ok = (s.round === 2 && tryDo('breakers')) || (unverified(['finance'])[0] && tryDo('investigate', unverified(['finance'])[0].id));
+      } else if (seat === 'researcher') {
+        ok = (!s.flags.knowsRoute && tryDo('reverse')) || tryDo('detector') || (s.round >= 4 && tryDo('brief'));
+      }
+      if (!ok) break;
+      known.splice(0, known.length, ...s.nodes.filter(n => n.infected && n.detected && !n.offline));
+    }
+    return done;
+  }
+  function autoFlash(s) {
+    const f = s.flash;
+    return { journalist: 'confirm', ambulance: 'divert', substation: 'island', rumour: 'presser' }[f.id];
   }
 
   // Shape required by the Final Boss level interface (specification.md §3).
@@ -537,14 +774,31 @@
     CHANNELS.forEach(c => { memory[c] = Math.round(s.filters[c] * 100) / 100; });
     return {
       level: 'cascade',
-      outcome: { grade: o.grade, harm: s.harm, trust: s.trust, actualInfected: o.actualInfected, everInfected: o.everInfected, winners: o.winners },
+      outcome: { grade: o.grade, redline: o.redline, meters: s.meters, trust: s.trust, actualInfected: o.actualInfected, everInfected: o.everInfected, winners: o.winners },
       adversaryMemory: memory,
-      decisions: s.history.map(h => ({ round: h.round, clock: h.clock, orders: h.orders, infected: h.infected, known: h.known, mutation: h.mutation }))
+      decisions: s.history
     };
   }
 
+  const ACTION_LIST = {};
+  SEATS.forEach(p => {
+    ACTION_LIST[p] = Object.keys(ACTIONS[p]).map(k => ({ id: k, ap: ACTIONS[p][k].ap, target: ACTIONS[p][k].target || null, once: !!ACTIONS[p][k].once, secret: !!ACTIONS[p][k].secret }));
+  });
+  const DILEMMA_LIST = {};
+  // 'stall' is what happens when the timer runs out; in round 4 stalling is also a real choice.
+  Object.keys(DILEMMAS).forEach(r => {
+    const keys = Object.keys(DILEMMAS[r].options).filter(k => k !== 'stall' || r === '4');
+    DILEMMA_LIST[r] = { id: DILEMMAS[r].id, owner: DILEMMAS[r].owner, options: keys, timeout: DILEMMAS[r].timeout, auto: DILEMMAS[r].auto };
+  });
+  const FLASH_LIST = {};
+  Object.keys(FLASHES).forEach(k => { FLASH_LIST[k] = { owner: FLASHES[k].owner, options: FLASHES[k].options ? Object.keys(FLASHES[k].options) : [], timeout: FLASHES[k].timeout || null, target: FLASHES[k].target || null }; });
+
   return {
-    CHANNELS, SECTORS, CLOCK, PERSONAS, RESOLVE_ORDER, COLLAPSE, ACTIONS: Object.keys(ACTIONS).reduce((a, k) => { a[k] = Object.keys(ACTIONS[k]); return a; }, {}),
-    createGame, startRound, resolveRound, isAvailable, secrets, levelResult
+    CHANNELS, SECTORS, SEATS, CLOCK, TICKS, AP, REDLINES, DOMAIN, DIFFICULTY,
+    ACTIONS: ACTION_LIST, DILEMMAS: DILEMMA_LIST, FLASHES: FLASH_LIST,
+    createGame, startRound, resolveDilemma, autoDilemma, tick, doAction, canDo, resolveFlash, autoFlash, endRound, autoPlay,
+    secrets, levelResult, neighbours, trustMult,
+    WILDCARDS: Object.fromEntries(Object.keys(WILDCARDS).map(k => [k, { rarity: WILDCARDS[k].rarity }])),
+    drawWildcards, playWildcard, autoWildcard, award, adjust
   };
 });

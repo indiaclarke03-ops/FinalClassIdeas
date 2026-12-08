@@ -61,6 +61,7 @@
     let bg = null;
     let t0 = performance.now(), last = t0;
     let spinTarget = null;
+    let running = true;
 
     // Fibonacci sphere of land-less "data dots"
     const DOTS = [];
@@ -209,6 +210,7 @@
 
     // ------- render -------
     function frame(now) {
+      if (!running) { last = now; requestAnimationFrame(frame); return; }
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       const time = (now - t0) / 1000;
@@ -431,6 +433,7 @@
       ripple,
       spinTo,
       onHover(cb) { onHover = cb; },
+      setRunning(r) { running = r; },
       resize
     };
   }

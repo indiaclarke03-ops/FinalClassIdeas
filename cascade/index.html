@@ -3,64 +3,82 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CASCADE: six people, one AI worm, 72 hours</title>
-<meta name="description" content="A pass-the-laptop strategy game for six decision makers. An AI-agent worm is spreading through the world's companies, and it learns from every defence you build.">
+<title>CASCADE: 72 hours to stop an AI-agent worm</title>
+<meta name="description" content="A real-time crisis game for six decision makers. A poisoned plugin turns the world's AI agents against the companies that run them. Play cards on a live board, vote on hard calls against the clock, draft wildcards and keep three red lines intact.">
 <link rel="stylesheet" href="cascade.css">
+<link rel="stylesheet" href="play.css">
 </head>
 <body>
-<canvas id="globe" aria-label="Network globe: organisations whose AI agents are connected. Infected organisations glow pink." role="img"></canvas>
+<canvas id="bg" aria-hidden="true"></canvas>
 
-<header class="topbar" aria-label="Game status">
-  <div class="brand"><span class="logo" aria-hidden="true"></span>CASCADE</div>
-  <ol class="clock" id="clock" aria-label="Rounds"></ol>
-  <div class="topbtns">
-    <button class="ghost" id="btn-rules" type="button">How to play</button>
-  </div>
-</header>
-
-<main id="hud" class="hud" hidden>
-  <section class="panel meters" aria-labelledby="m-h">
-    <h2 id="m-h" class="eyebrow">Shared state</h2>
-    <div class="meter" id="meter-harm">
-      <div class="meter-top"><span>Systemic harm</span><b id="harm-v">0</b></div>
-      <div class="bar"><i id="harm-bar"></i><em class="collapse-mark" title="Collapse at 100"></em></div>
-      <small>Collapse at 100: everyone loses.</small>
+<div id="app" hidden>
+  <header class="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true"></span><span>CASCADE</span></div>
+    <ol class="phases" id="phases" aria-label="Phase of this period">
+      <li data-p="alert">Alert</li><li data-p="decision">Vote</li><li data-p="wild">Wildcard</li><li data-p="ops">Operations</li><li data-p="sitrep">Sitrep</li>
+    </ol>
+    <div class="wild-badge" id="wild-badge" hidden></div>
+    <div class="period" id="period" aria-live="polite"></div>
+    <div class="timer" id="timer" role="timer" aria-live="off">
+      <svg viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="19" class="track"/><circle cx="22" cy="22" r="19" class="ring" id="timer-ring"/></svg>
+      <b id="timer-text">--:--</b><span id="timer-label"></span>
     </div>
-    <div class="meter" id="meter-trust">
-      <div class="meter-top"><span>Public trust</span><b id="trust-v">60</b></div>
-      <div class="bar trust"><i id="trust-bar"></i></div>
-      <small>Low trust makes all harm worse.</small>
+    <div class="tools">
+      <button class="icon" id="btn-pause" type="button" aria-pressed="false" title="Pause (P)">⏸<span class="sr-only">Pause</span></button>
+      <button class="icon" id="btn-sound" type="button" aria-pressed="true" title="Sound">🔊<span class="sr-only">Sound</span></button>
+      <button class="icon" id="btn-help" type="button" title="How to play">?<span class="sr-only">How to play</span></button>
     </div>
-    <div class="stats">
-      <div><b id="known-v">1</b><span>known infections</span></div>
-      <div><b id="offline-v">0</b><span>organisations offline</span></div>
+  </header>
+
+  <aside class="hud" aria-label="Red lines and public trust">
+    <section id="gauges" aria-label="Red lines: cross one and everyone loses"></section>
+    <section id="trustp" aria-label="Public trust"></section>
+    <section id="routes" aria-label="The worm's routes"></section>
+  </aside>
+
+  <main class="stage" id="stage">
+    <canvas id="board" aria-label="Operations board. Organisations grouped by sector. With the keyboard: press a card number, then use the arrow keys to choose a target and Enter to play."></canvas>
+    <div class="objective" id="hint" aria-live="polite"></div>
+    <div class="banner" id="banner" hidden></div>
+    <div class="combo" id="combo" aria-hidden="true"></div>
+    <div class="legend" aria-hidden="true">
+      <span><i class="lg unk">?</i>unchecked</span><span><i class="lg ok"></i>clean</span><span><i class="lg inf"></i>infected</span><span><i class="lg off"></i>offline</span><span><i class="lg pkt"></i>suspicious traffic</span>
     </div>
-    <p class="hint" id="harm-hint" hidden>Harm is rising faster than the known infections explain.</p>
-  </section>
+    <div class="zoom">
+      <button class="icon" id="z-in" type="button" title="Zoom in">+</button>
+      <button class="icon" id="z-out" type="button" title="Zoom out">−</button>
+      <button class="icon" id="z-reset" type="button" title="Reset view">⌂</button>
+    </div>
+    <div class="toasts" id="toasts" aria-live="polite"></div>
+  </main>
 
-  <section class="panel threat" aria-labelledby="t-h">
-    <h2 id="t-h" class="eyebrow">Threat profile</h2>
-    <div id="threat"></div>
-  </section>
+  <aside class="feed" aria-labelledby="wi-h">
+    <h2 id="wi-h" class="eyebrow">Live feed</h2>
+    <ol id="wire"></ol>
+  </aside>
 
-  <section class="panel roster" aria-labelledby="r-h">
-    <h2 id="r-h" class="eyebrow">The table</h2>
-    <ul id="roster"></ul>
-  </section>
-
-  <section class="panel ticker" aria-labelledby="k-h">
-    <h2 id="k-h" class="eyebrow">Wire</h2>
-    <ol id="ticker"></ol>
-  </section>
-</main>
+  <footer class="dock">
+    <nav class="seats" id="seats" aria-label="Seats"></nav>
+    <div class="hand" id="hand" aria-label="Your cards"></div>
+    <div class="dock-end" id="dock-end"></div>
+  </footer>
+  <div class="crawl" aria-hidden="true"><span class="tag">LIVE</span><div class="crawl-track"><p id="crawl"></p></div></div>
+</div>
 
 <div id="overlay" class="overlay" role="dialog" aria-modal="true" aria-labelledby="ov-title"></div>
-<div id="live" class="sr-only" aria-live="polite"></div>
+<div id="peek" class="peek-layer" role="dialog" aria-modal="true" aria-labelledby="pk-title" hidden></div>
+<div id="coach" class="coach" role="dialog" aria-live="polite" hidden></div>
+<div id="fly" class="fly-layer" aria-hidden="true"></div>
+<div class="edge" aria-hidden="true"></div>
+<div id="live" class="sr-only" aria-live="assertive"></div>
 
 <script src="engine.js"></script>
 <script src="data.js"></script>
+<script src="cards.js"></script>
 <script src="portraits.js"></script>
+<script src="audio.js"></script>
 <script src="globe.js"></script>
+<script src="board.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
