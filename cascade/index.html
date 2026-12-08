@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CASCADE: six people, one AI worm, 72 hours</title>
+<meta name="description" content="A pass-the-laptop strategy game for six decision makers. An AI-agent worm is spreading through the world's companies, and it learns from every defence you build.">
+<link rel="stylesheet" href="cascade.css">
+</head>
+<body>
+<canvas id="globe" aria-label="Network globe: organisations whose AI agents are connected. Infected organisations glow pink." role="img"></canvas>
+
+<header class="topbar" aria-label="Game status">
+  <div class="brand"><span class="logo" aria-hidden="true"></span>CASCADE</div>
+  <ol class="clock" id="clock" aria-label="Rounds"></ol>
+  <div class="topbtns">
+    <button class="ghost" id="btn-rules" type="button">How to play</button>
+  </div>
+</header>
+
+<main id="hud" class="hud" hidden>
+  <section class="panel meters" aria-labelledby="m-h">
+    <h2 id="m-h" class="eyebrow">Shared state</h2>
+    <div class="meter" id="meter-harm">
+      <div class="meter-top"><span>Systemic harm</span><b id="harm-v">0</b></div>
+      <div class="bar"><i id="harm-bar"></i><em class="collapse-mark" title="Collapse at 100"></em></div>
+      <small>Collapse at 100: everyone loses.</small>
+    </div>
+    <div class="meter" id="meter-trust">
+      <div class="meter-top"><span>Public trust</span><b id="trust-v">60</b></div>
+      <div class="bar trust"><i id="trust-bar"></i></div>
+      <small>Low trust makes all harm worse.</small>
+    </div>
+    <div class="stats">
+      <div><b id="known-v">1</b><span>known infections</span></div>
+      <div><b id="offline-v">0</b><span>organisations offline</span></div>
+    </div>
+    <p class="hint" id="harm-hint" hidden>Harm is rising faster than the known infections explain.</p>
+  </section>
+
+  <section class="panel threat" aria-labelledby="t-h">
+    <h2 id="t-h" class="eyebrow">Threat profile</h2>
+    <div id="threat"></div>
+  </section>
+
+  <section class="panel roster" aria-labelledby="r-h">
+    <h2 id="r-h" class="eyebrow">The table</h2>
+    <ul id="roster"></ul>
+  </section>
+
+  <section class="panel ticker" aria-labelledby="k-h">
+    <h2 id="k-h" class="eyebrow">Wire</h2>
+    <ol id="ticker"></ol>
+  </section>
+</main>
+
+<div id="overlay" class="overlay" role="dialog" aria-modal="true" aria-labelledby="ov-title"></div>
+<div id="live" class="sr-only" aria-live="polite"></div>
+
+<script src="engine.js"></script>
+<script src="data.js"></script>
+<script src="portraits.js"></script>
+<script src="globe.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
